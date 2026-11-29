@@ -57,7 +57,7 @@ jobs:
           python3 scripts/m0a_baseline.py --stage-runtime "$runtime" --cache "$cache"
           bash metal4/build_ios.sh "$PWD/depends/metal4"
           mkdir -p depends/java-25-openjdk
-          tar -xJf "$runtime/jre25-ios-arm64-20260710-release.tar.xz" -C depends/java-25-openjdk
+          tar -xJf "$runtime/jre25-ios-arm64-release.tar.xz" -C depends/java-25-openjdk
       - uses: actions/setup-java@v4
         with:
           distribution: zulu

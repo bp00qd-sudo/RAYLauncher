@@ -208,6 +208,20 @@
     return tasks;
 }
 
+- (NSURLSessionDownloadTask *)downloadClientLoggingConfig {
+    NSDictionary *file = self.metadata[@"logging"][@"client"][@"file"];
+    NSString *name = file[@"id"];
+    NSString *url = file[@"url"];
+    if (!name.length || !url.length || [name isEqualToString:@"client-1.7.xml"] ||
+        [name isEqualToString:@"client-1.12.xml"]) {
+        return nil;
+    }
+
+    NSString *path = [@(getenv("GAME_DIR")) stringByAppendingPathComponent:name];
+    return [self createDownloadTask:url size:[file[@"size"] unsignedLongLongValue]
+                               sha:file[@"sha1"] altName:nil toPath:path];
+}
+
 - (NSArray *)downloadClientAssets {
     NSMutableArray *tasks = [NSMutableArray new];
     NSDictionary *assets = self.metadata[@"assetIndexObj"];
@@ -251,6 +265,8 @@
     [self prepareForDownload];
     [self downloadVersionMetadata:version success:^{
         [self downloadAssetMetadataWithSuccess:^{
+            NSURLSessionDownloadTask *loggingTask = [self downloadClientLoggingConfig];
+            if (self.progress.cancelled) return;
             NSArray *libTasks = [self downloadClientLibraries];
             NSArray *assetTasks = [self downloadClientAssets];
             // Drop the 1 byte we set initially
@@ -264,6 +280,7 @@
                 self.textProgress.completedUnitCount = 1;
                 return;
             }
+            [loggingTask resume];
             [libTasks makeObjectsPerformSelector:@selector(resume)];
             [assetTasks makeObjectsPerformSelector:@selector(resume)];
             [self.metadata removeObjectForKey:@"assetIndexObj"];

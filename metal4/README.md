@@ -28,7 +28,7 @@ gradle -p metal4/fabric check build
 
 从 **Minecraft 26.3 iOS development IPA** 工作流同一次运行下载两个产物。解压 `raylauncher-minecraft26-dev-*` 后，把其中的 `RAYLauncher-Minecraft26-dev.ipa` 交给 SideStore。该 IPA 使用上游的 `org.angelauramc.amethyst` 标识，已有同标识的安装请先备份实例。`verification.json` 记录打包校验及 IPA 的 SHA-256。解压 `raylauncher-minecraft26-fabric-*` 后，把其中的 `amethyst-metal4-fabric-*.jar` 放入测试实例的 `mods/`。
 
-记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。启动器日志应记录 Java `25.0.4-internal-adhoc.ci.openjdk-25`、JIT 状态和 SDL3 与 LWJGL 共用的 Vulkan 加载器。每次退出并重新打开应用后再切换测试配置。
+记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。开发包使用 Java `25.0.5.0.3`，包含 iOS 镜像代码缓存的 `UpcallStub` 修复。JVM 崩溃时，把 Documents/Logs 里的启动器 `.log` 和同名开头的 `-hs_err_pid*.log` 一起保留。每次退出并重新打开应用后再切换测试配置。 [OpenJDK 修复](https://github.com/AngelAuraMC/angelauramc-openjdk-build/pull/17) · [运行时构建](https://github.com/Raymon82777/angelauramc-openjdk-build/actions/runs/40983874476)
 
 1. **原版 26.3。** 创建干净实例。启动器会在启动时把 `preferredGraphicsBackend:"vulkan"` 写入实例的 `options.txt`。进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
 2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。

@@ -23,6 +23,9 @@ class Artifact:
     digest: str
 
 
+JAVA_RUNTIME = "25.0.5.0.3-internal-adhoc.runner.openjdk-25"
+JAVA_RUNTIME_TARBALL = "jre25-ios-arm64-20261030-release.tar.xz"
+
 ARTIFACTS = {
     "minecraft-manifest": Artifact(
         "26.3", "26.3.json",
@@ -71,9 +74,10 @@ ARTIFACTS = {
         "36070ee5b3033fa9d90c51a768823a688d2660fb2a736366ae37541438d798e",
     ),
     "java-ios": Artifact(
-        "25.0.4-internal-adhoc.ci.openjdk-25 (20260710)", "jre25-ios-aarch64.zip",
-        "https://assets.angelauramc.dev/openjdk/ios-arm64/jre25-ios-aarch64.zip",
-        "sha256", "3686cc278ff2d394b13cc449907259596451829bab0187786264c598dd6bd888",
+        JAVA_RUNTIME, "jre25-ios-aarch64.zip",
+        "https://github.com/Raymon82777/angelauramc-openjdk-build/releases/download/"
+        "jre25-ios-upcallstub-20261030/jre25-ios-aarch64.zip",
+        "sha256", "e6d1179deebcca9f1d68a3d231e074c58030f03ed357be8ca819407253fbd7fd",
     ),
     "moltenvk": Artifact(
         "v1.4.2", "MoltenVK-ios.tar",
@@ -90,6 +94,9 @@ SOURCES = {
         "https://github.com/Gsjsjzhznsz/Prisma-Minecraft-iOS-Launcher2",
         "147a119075aa3f9d83c260f9310ae5e0593fea5b",
     ),
+    "java-ios": (
+        "https://github.com/Raymon82777/angelauramc-openjdk-build", "a7f5e21f64e0beee0828bc5abb3b590373f8f4d6",
+    ),
     "vitrail": ("https://github.com/avpbynf/vitrail-shaders", "7a3cdcbe1dfd7e04fb2b3021ee8352d341e7647e"),
     "moltenvk": ("https://github.com/KhronosGroup/MoltenVK", "db66022459ffb663aa2b50f6b018bc2e124f5edf"),
     "lwjgl": ("https://github.com/LWJGL/lwjgl3", "30fac9b95f99cda97312232be25ba55297bf9951"),
@@ -105,7 +112,6 @@ PACKAGED_NATIVE = {
     "libSDL3.dylib", "libopenal.dylib", "libfreetype.dylib", "libshaderc.dylib",
     "libspirv-cross.dylib", "libMoltenVK.dylib",
 }
-JAVA_RUNTIME = "25.0.4-internal-adhoc.ci.openjdk-25"
 
 
 def file_digest(path, algorithm="sha256"):
@@ -187,10 +193,10 @@ def stage_runtime(dist, cache):
     verify(java_path, java_artifact)
     with ZipFile(java_path) as archive:
         tarballs = [name for name in archive.namelist() if name.endswith(".tar.xz")]
-        if tarballs != ["jre25-ios-arm64-20260710-release.tar.xz"]:
+        if tarballs != [JAVA_RUNTIME_TARBALL]:
             raise ValueError("Unexpected Java 25 iOS archive layout")
-        destination = dist / tarballs[0]
-        with archive.open(tarballs[0]) as source, destination.open("wb") as output:
+        destination = dist / "jre25-ios-arm64-release.tar.xz"
+        with archive.open(JAVA_RUNTIME_TARBALL) as source, destination.open("wb") as output:
             shutil.copyfileobj(source, output)
 
     metadata = {
