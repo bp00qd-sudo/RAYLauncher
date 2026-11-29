@@ -439,7 +439,7 @@
  
  #include "SDL_uikitvideo.h"
  #include "SDL_uikitevents.h"
-@@ -35,6 +38,88 @@
+@@ -35,6 +38,90 @@
  #include "SDL_uikitopenglview.h"
  
  #include <Foundation/Foundation.h>
@@ -485,7 +485,9 @@
 +    }
 +    if (!active) {
 +        SDL_ResetKeyboard();
-+        SDL_ResetMouse();
++        for (Uint8 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; ++button) {
++            SDL_SendMouseButton(0, RAYWindow, SDL_DEFAULT_MOUSE_ID, button, false);
++        }
 +    }
 +    SDL_SetKeyboardFocus(active ? RAYWindow : NULL);
 +    SDL_SetMouseFocus(active ? RAYWindow : NULL);
@@ -528,7 +530,7 @@
  
  @implementation SDL_UIKitWindowData
  
-@@ -128,6 +213,25 @@
+@@ -128,6 +215,25 @@
  
  bool UIKit_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props)
  {
@@ -554,7 +556,7 @@
      @autoreleasepool {
          SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
          SDL_UIKitDisplayData *data = (__bridge SDL_UIKitDisplayData *)display->internal;
-@@ -236,7 +340,9 @@
+@@ -236,7 +342,9 @@
  {
      @autoreleasepool {
          SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
@@ -565,7 +567,7 @@
  
          // Make this window the current mouse focus for touch input
          SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
-@@ -253,6 +359,10 @@
+@@ -253,6 +361,10 @@
  
  void UIKit_HideWindow(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -576,7 +578,7 @@
      @autoreleasepool {
          SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
          data.uiwindow.hidden = YES;
-@@ -272,6 +382,9 @@
+@@ -272,6 +384,9 @@
  
  static void UIKit_UpdateWindowBorder(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -586,7 +588,7 @@
      SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
      SDL_uikitviewcontroller *viewcontroller = data.viewcontroller;
  
-@@ -335,6 +448,14 @@
+@@ -335,6 +450,14 @@
  
  void UIKit_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -601,7 +603,7 @@
      @autoreleasepool {
          if (window->internal != NULL) {
              SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
-@@ -365,6 +486,13 @@
+@@ -365,6 +488,13 @@
  
  void UIKit_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h)
  {
@@ -670,7 +672,7 @@
 +        layer.drawableSize = CGSizeMake(width, height);
 +        const VkMetalSurfaceCreateInfoEXT info = {
 +            .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
-+            .pLayer = (__bridge const CAMetalLayer *)layer,
++            .pLayer = layer,
 +        };
 +        result = vkCreateMetalSurfaceEXT(instance, &info, allocator, surface);
 +        if (result != VK_SUCCESS) {
