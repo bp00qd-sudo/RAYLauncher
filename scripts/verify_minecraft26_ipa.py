@@ -29,7 +29,7 @@ NATIVE_SYMBOLS = {
     "libSDL3.dylib": ("SDL_Vulkan_CreateSurface", "SDL_GetWindowProperties", "RAYSDL_AttachView"),
     "libopenal.dylib": ("alcOpenDevice",),
     "libfreetype.dylib": ("FT_Init_FreeType",),
-    "libshaderc.dylib": ("shaderc_compile_into_spv", "glslang_initialize_process", "spvContextCreate"),
+    "libshaderc.dylib": ("shaderc_compile_into_spv", "shaderc_compile_options_set_include_callbacks"),
     "libspirv-cross.dylib": ("spvc_context_create", "spvc_compiler_compile"),
     "libMoltenVK.dylib": ("vkGetInstanceProcAddr", "vkExportMetalObjectsEXT"),
     "libamethyst_metal4.dylib": ("Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor",),

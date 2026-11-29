@@ -1,6 +1,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #import "authenticator/BaseAuthenticator.h"
+#import "JavaLauncher.h"
 #import "LauncherNavigationController.h"
 #import "LauncherPreferences.h"
 #import "MinecraftResourceUtils.h"
@@ -68,17 +69,20 @@
 }
 
 + (void)tweakVersionJson:(NSMutableDictionary *)json {
+    BOOL minecraft26 = usesMinecraft26Runtime(json);
     // Exclude some libraries
     for (NSMutableDictionary *library in json[@"libraries"]) {
+        NSArray<NSString *> *coordinates = [library[@"name"] componentsSeparatedByString:@":"];
         library[@"skip"] = @(
             // Exclude platform-dependant libraries
             library[@"downloads"][@"classifiers"] != nil ||
             library[@"natives"] != nil ||
+            (minecraft26 && coordinates.count > 3) ||
             // Exclude LWJGL libraries
             [library[@"name"] hasPrefix:@"org.lwjgl"]
         );
 
-        NSString *versionStr = [library[@"name"] componentsSeparatedByString:@":"][2];
+        NSString *versionStr = coordinates[2];
         NSArray<NSString *> *version = [versionStr componentsSeparatedByString:@"."];
         if ([library[@"name"] hasPrefix:@"net.java.dev.jna:jna:"]) {
             // Special handling for LabyMod 1.8.9 and Forge 1.12.2(?)

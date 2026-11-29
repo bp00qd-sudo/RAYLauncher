@@ -22,7 +22,19 @@ gradle -p metal4/fabric check build
 
 2026-11-29，iPhone 16（A18，iOS 27.3 build `24C5049f`），SideStore 自签，探针 0.2（`c47f4bc6`，iOS 26.2 SDK）。三份 Documents 日志均以 `status=0 interrupted=no` 结束。Vulkan 两种提交模式均通过六帧、两槽及 D32／D32S8 读回。流水模式验证了槽位复用等待 Metal 释放，两种模式的模拟提交失败均未推进计数器。MetalFX 的五条 2× 路径及 3× 色阶检查通过。联合降噪 2× 的独立 GPU 样本为 15.040–22.704 ms。游戏内热机 P95 等待 M0b 测量。 [探针构建](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46232287524)
 
-Minecraft 26.3 需要 iOS arm64 的 LWJGL 3.4.3 原生绑定及 SDL 3.4.14／UIKit 接入。官方启动器基线仍使用 GLFW。Prisma 的 SDL3 集成是参考，其打包版本为 LWJGL 3.4.1。3.4.3 的 `MemoryUtil` 初始化依赖旧 iOS dylib 缺少的 JNI 导出，`Upcalls` 也需要重新移植。因此待完整运行时可用后，再用固定的 Fabric、Sodium 和 Vitrail 版本进世界，采集 Fabric 诊断日志中的实际图形后端、Java、LWJGL 和模组版本。
+## Minecraft 26.3 启动器真机验收
+
+从 **Minecraft 26.3 iOS development IPA** 工作流同一次运行下载两个产物。解压 `raylauncher-minecraft26-dev-*` 后，把其中的 `RAYLauncher-Minecraft26-dev.ipa` 交给 SideStore。该 IPA 使用上游的 `org.angelauramc.amethyst` 标识，已有同标识的安装请先备份实例。`verification.json` 记录打包校验及 IPA 的 SHA-256。解压 `raylauncher-minecraft26-fabric-*` 后，把其中的 `amethyst-metal4-fabric-*.jar` 放入测试实例的 `mods/`。
+
+记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。启动器日志应记录 Java `25.0.4-internal-adhoc.ci.openjdk-25`、JIT 状态和 SDL3 与 LWJGL 共用的 Vulkan 加载器。每次退出并重新打开应用后再切换测试配置。
+
+1. **原版 26.3。** 创建干净实例。关闭游戏后在实例的 `options.txt` 设置 `preferredGraphicsBackend:"vulkan"`。重启、进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
+2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。
+3. **Sodium。** 加入 Fabric API `0.166.2+26.3` 和 Sodium `0.9.2+mc26.3`。在地形可见的世界移动并等待加载，日志应有 `Sodium world state (initialized=true, visibleChunks=…)`，其中可见区块数大于零。
+4. **Vitrail 旁路。** 在同一模组组上加入 Vitrail `0.13.0-beta` 的 26.3 构建。以 Vitrail 界面关闭光影，确认 `vitrail/pack.txt` 的 `enabled=false`。如果此前选过光影包，记录文件中的选包行，关闭并重开后选包应保留。打开游戏的顺序无关透明选项后进世界，日志应有 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。
+5. **Complementary 预检。** 在复制的实例中，从 Modrinth 下载并导入原版 Complementary Unbound r5.9 ZIP。用 `baseline.json` 的哈希核对 ZIP。选 `LOW`，在 Vitrail 界面开启光影后重新进世界，收集实际 Vulkan 日志、`drawingPack=true` 和画面。记录编译失败或回退原因。 [Complementary Unbound r5.9](https://modrinth.com/shader/complementary-unbound/version/w6dISYOd)
+
+验收时打开启动器设置中的「检查游戏完整性」。`baseline.json` 包含 Fabric、Sodium、Vitrail 和 Complementary 的下载地址与摘要。报告同时保存启动器和游戏日志，并注明测试的系统版本。iOS 27.3 的结果单独记录，iOS 26 目标仍需在该系统上运行。
 
 游戏内 Vulkan 帧发布、独占 Metal 呈现、Native MRT 与 Iris `final` 交接待实现。安全启动状态机的单元测试覆盖尝试残留、隔离规则和真实帧计数，实际游戏呈现与前后台事件仍待接入。
 

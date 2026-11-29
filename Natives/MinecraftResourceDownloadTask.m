@@ -171,6 +171,10 @@
     NSMutableArray *tasks = [NSMutableArray new];
     for (NSDictionary *library in self.metadata[@"libraries"]) {
         NSString *name = library[@"name"];
+        if ([library[@"skip"] boolValue]) {
+            NSLog(@"[MCDL] Skipped library %@", name);
+            continue;
+        }
 
         NSMutableDictionary *artifact = library[@"downloads"][@"artifact"];
         if (artifact == nil && [name containsString:@":"]) {
@@ -180,18 +184,19 @@
             NSArray *libParts = [name componentsSeparatedByString:@":"];
             artifact[@"path"] = [NSString stringWithFormat:@"%1$@/%2$@/%3$@/%2$@-%3$@.jar", [libParts[0] stringByReplacingOccurrencesOfString:@"." withString:@"/"], libParts[1], libParts[2]];
             artifact[@"url"] = [NSString stringWithFormat:@"%@%@", prefix, artifact[@"path"]];
-            artifact[@"sha1"] = library[@"checksums"][0];
+            artifact[@"sha1"] = library[@"sha1"] ?: [library[@"checksums"] firstObject];
+            artifact[@"size"] = library[@"size"];
+            // The exact Fabric 26.3 profile omits the Loader artifact digest.
+            if ([name isEqualToString:@"net.fabricmc:fabric-loader:0.19.5"] && !artifact[@"sha1"]) {
+                artifact[@"sha1"] = @"ff9e65cffca4a67f31523e1807fe0855940fcbfa";
+                artifact[@"size"] = @1984980;
+            }
         }
 
         NSString *path = [NSString stringWithFormat:@"%s/libraries/%@", getenv("GAME_DIR"), artifact[@"path"]];
         NSString *sha = artifact[@"sha1"];
         NSUInteger size = [artifact[@"size"] unsignedLongLongValue];
         NSString *url = artifact[@"url"];
-        if ([library[@"skip"] boolValue]) {
-            NSLog(@"[MDCL] Skipped library %@", name);
-            continue;
-        }
-
         NSURLSessionDownloadTask *task = [self createDownloadTask:url size:size sha:sha altName:name toPath:path success:nil];
         if (task) {
             [tasks addObject:task];

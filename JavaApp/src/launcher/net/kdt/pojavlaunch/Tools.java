@@ -297,10 +297,12 @@ createLibraryInfo(libItem);
 
     public static String[] generateLibClasspath(JMinecraftVersionList.Version info) {
         List<String> libDir = new ArrayList<String>();
+        boolean minecraft26 = "26.3".equals(info.inheritsFrom == null ? info.id : info.inheritsFrom);
 
         preProcessLibraries(info.libraries);
         for (DependentLibrary libItem : info.libraries) {
-            if (libItem._skip) continue;
+            // The 26.3 manifests use classified artifacts for desktop native libraries.
+            if (libItem._skip || (minecraft26 && libItem.name.split(":", -1).length > 3)) continue;
             String fullPath = Tools.DIR_HOME_LIBRARY + "/" + artifactToPath(libItem);
             if (!libDir.contains(fullPath)) {
                 libDir.add(fullPath);
