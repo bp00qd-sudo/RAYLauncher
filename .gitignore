@@ -14,3 +14,6 @@ project.xcworkspace/
 /depends
 /Natives/config.h
 entitlements.codesign.xml
+/metal4/fabric/.gradle/
+/metal4/fabric/build/
+/scripts/__pycache__/

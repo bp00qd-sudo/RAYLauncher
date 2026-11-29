@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "amethyst-metal4",
+  "version": "${version}",
+  "name": "Amethyst Metal 4 Diagnostics",
+  "description": "Records the active Minecraft 26.3 renderer and the Amethyst native JNI result.",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.amethyst.metal4.Metal4Diagnostics"] },
+  "mixins": ["amethyst-metal4.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "26.3",
+    "java": ">=25"
+  }
+}

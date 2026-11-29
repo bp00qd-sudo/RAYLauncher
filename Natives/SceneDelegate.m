@@ -1,11 +1,13 @@
 #import "SceneDelegate.h"
+#import "PLProfiles.h"
+#import "ShaderPackImporter.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 
 extern UIWindow *mainWindow;
 
 @interface SceneDelegate ()
-
+- (void)importShaderPackURLs:(NSSet<UIOpenURLContext *> *)contexts;
 @end
 
 @implementation SceneDelegate
@@ -18,8 +20,30 @@ extern UIWindow *mainWindow;
     mainWindow = self.window;
     launchInitialViewController(self.window);
     [self.window makeKeyAndVisible];
+    [self importShaderPackURLs:connectionOptions.URLContexts];
 }
 
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    [self importShaderPackURLs:URLContexts];
+}
+
+- (void)importShaderPackURLs:(NSSet<UIOpenURLContext *> *)contexts {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    for (UIOpenURLContext *context in contexts) {
+        NSURL *url = context.URL;
+        if (!url.isFileURL) continue;
+        NSString *extension = url.pathExtension.lowercaseString;
+        if ([extension isEqualToString:@"metal4pack"] || [extension isEqualToString:@"zip"]) {
+            [files addObject:url];
+        }
+    }
+    if (files.count == 0) return;
+
+    NSString *gameDirectory = AMEShaderPackGameDirectory(PLProfiles.current.selectedProfile);
+    AMEImportShaderPacks(files, gameDirectory, ^(NSUInteger imported, NSArray<NSString *> *errors) {
+        AMEShowShaderPackImportResult(self.window.rootViewController, imported, errors);
+    });
+}
 
 - (void)sceneDidDisconnect:(UIScene *)scene {
     // Called as the scene is being released by the system.

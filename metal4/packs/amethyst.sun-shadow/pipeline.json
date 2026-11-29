@@ -1,0 +1,8 @@
+{
+  "formatVersion": 1,
+  "id": "amethyst.sun-shadow",
+  "library": "lighting.metallib",
+  "source": "lighting.metal",
+  "requires": [],
+  "lighting": "amethystSunShadow"
+}

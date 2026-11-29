@@ -1,0 +1,58 @@
+name: Metal 4 M0a
+
+on:
+  push:
+    paths:
+      - 'metal4/**'
+      - 'scripts/m0a_baseline.py'
+      - 'scripts/select_xcode_26_2.sh'
+      - '.github/workflows/metal4-m0a.yml'
+  pull_request:
+    paths:
+      - 'metal4/**'
+      - 'scripts/m0a_baseline.py'
+      - 'scripts/select_xcode_26_2.sh'
+      - '.github/workflows/metal4-m0a.yml'
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26.2
+        run: bash scripts/select_xcode_26_2.sh
+      - name: Build and verify iOS arm64 diagnostics
+        run: |
+          python3 scripts/m0a_baseline.py --download depends/m0a --only moltenvk
+          bash metal4/m0a/build_ios.sh artifacts/m0a depends/m0a/MoltenVK-ios.tar
+          bash metal4/build_ios.sh artifacts/metal4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raylauncher-metal4-m0a-${{ github.sha }}
+          path: |
+            artifacts/m0a/AmethystM0a-unsigned.ipa
+            artifacts/metal4/*
+          if-no-files-found: error
+
+  fabric:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.2'
+      - name: Build and test Fabric diagnostics
+        working-directory: metal4/fabric
+        run: gradle check build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raylauncher-fabric-26.3-${{ github.sha }}
+          path: |
+            metal4/fabric/build/libs/*.jar
+            !metal4/fabric/build/libs/*-sources.jar
+          if-no-files-found: error

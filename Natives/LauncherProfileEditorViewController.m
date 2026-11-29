@@ -4,6 +4,7 @@
 #import "MinecraftResourceUtils.h"
 #import "PickTextField.h"
 #import "PLProfiles.h"
+#import "ShaderPackImporter.h"
 #import "UIKit+hook.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
@@ -109,6 +110,12 @@
               @"type": self.typeTextField,
               @"placeholder": [NSString stringWithFormat:@". -> /Documents/instances/%@", getPrefObject(@"general.game_directory")]
             },
+            @{@"key": @"shaderPackLibrary",
+              @"icon": @"paintbrush",
+              @"title": @"Shader Packs",
+              @"type": self.typeButton,
+              @"action": ^void(){ [weakSelf openShaderPacks]; }
+            },
             // Video and renderer settings
             @{@"key": @"renderer",
               @"icon": @"cpu",
@@ -149,6 +156,13 @@
     ];
 
     [super viewDidLoad];
+}
+
+- (void)openShaderPacks {
+    [self.view endEditing:YES];
+    AMEShaderPackLibraryViewController *library = [[AMEShaderPackLibraryViewController alloc]
+        initWithGameDirectory:AMEShaderPackGameDirectory(self.profile)];
+    [self.navigationController pushViewController:library animated:YES];
 }
 
 - (void)actionClose {

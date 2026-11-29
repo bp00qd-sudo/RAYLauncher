@@ -332,3 +332,27 @@
 "controller_configurator.section.footer.menu_mappings" = "Bindings when the mouse is not locked, such as on the title screen or in the pause menu.";
 "controller_configurator.section.controller_style" = "Controller type";
 "controller_configurator.section.footer.controller_style" = "Show different controller button names in this configurator.";
+
+/* Shader pack import */
+"Shader Packs" = "Shader Packs";
+"Choose a shader pack file." = "Choose a shader pack file.";
+"The ZIP contains an invalid path, duplicate entry, or password-protected entry." = "The ZIP contains an invalid path, duplicate entry, or password-protected entry.";
+"Expected either a valid pipeline.json or a shaders/ directory at the ZIP root." = "Expected either a valid pipeline.json or a shaders/ directory at the ZIP root.";
+"Cannot read pipeline.json." = "Cannot read pipeline.json.";
+"pipeline.json must contain a JSON object." = "pipeline.json must contain a JSON object.";
+"Only Metal 4 pack format version 1 is supported." = "Only Metal 4 pack format version 1 is supported.";
+"The Metal 4 pack manifest has an invalid ID, entry point, or capability requirement." = "The Metal 4 pack manifest has an invalid ID, entry point, or capability requirement.";
+"The Metal 4 pack requests an unrecognized rendering capability." = "The Metal 4 pack requests an unrecognized rendering capability.";
+"The manifest must name an existing .metallib or .metal file." = "The manifest must name an existing .metallib or .metal file.";
+"The selected game's shader pack directory is unavailable." = "The selected game's shader pack directory is unavailable.";
+"Invalid ZIP." = "Invalid ZIP.";
+"Imported %lu pack(s)." = "Imported %lu pack(s).";
+"Import Shader Packs" = "Import Shader Packs";
+"Import" = "Import";
+"%@ (Built-in)" = "%@ (Built-in)";
+"Metal 4 Native Packs" = "Metal 4 Native Packs";
+"Iris Packs" = "Iris Packs";
+"All instances share native packs. Native rendering is pending device validation." = "All instances share native packs. Native rendering is pending device validation.";
+"Iris ZIP files are stored in this profile's shaderpacks directory." = "Iris ZIP files are stored in this profile's shaderpacks directory.";
+"No Shader Packs" = "No Shader Packs";
+"The dropped file could not be opened." = "The dropped file could not be opened.";

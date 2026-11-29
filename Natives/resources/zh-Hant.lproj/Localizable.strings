@@ -191,3 +191,27 @@
 "preference.title.debug_show_layout_overlap" = "顯示重複的佈局";
 "preference.detail.debug_show_layout_overlap" = "通過用透明顏色來覆蓋所有視圖，來顯示重複的視圖";
 "controller_configurator.playstation.title.named_back" = "選擇";
+
+/* Shader pack import */
+"Shader Packs" = "光影管理";
+"Choose a shader pack file." = "請選擇光影包檔案。";
+"The ZIP contains an invalid path, duplicate entry, or password-protected entry." = "ZIP 含有無效路徑、重複項目或受密碼保護的項目。";
+"Expected either a valid pipeline.json or a shaders/ directory at the ZIP root." = "ZIP 根目錄需要有效的 pipeline.json 或 shaders/ 目錄。";
+"Cannot read pipeline.json." = "無法讀取 pipeline.json。";
+"pipeline.json must contain a JSON object." = "pipeline.json 必須包含一個 JSON 物件。";
+"Only Metal 4 pack format version 1 is supported." = "僅支援 Metal 4 光影包格式第 1 版。";
+"The Metal 4 pack manifest has an invalid ID, entry point, or capability requirement." = "Metal 4 光影包的 ID、著色入口或能力需求無效。";
+"The Metal 4 pack requests an unrecognized rendering capability." = "Metal 4 光影包宣告了無法辨識的渲染能力。";
+"The manifest must name an existing .metallib or .metal file." = "資訊清單必須指定包內已有的 .metallib 或 .metal 檔案。";
+"The selected game's shader pack directory is unavailable." = "目前遊戲的光影包目錄無法使用。";
+"Invalid ZIP." = "ZIP 檔案無效。";
+"Imported %lu pack(s)." = "已匯入 %lu 個光影包。";
+"Import Shader Packs" = "匯入光影包";
+"Import" = "匯入";
+"%@ (Built-in)" = "%@（內建）";
+"Metal 4 Native Packs" = "Metal 4 原生光影";
+"Iris Packs" = "Iris 光影";
+"All instances share native packs. Native rendering is pending device validation." = "所有執行個體共用原生包。原生渲染有待實機驗證。";
+"Iris ZIP files are stored in this profile's shaderpacks directory." = "Iris ZIP 檔案儲存在目前設定檔的 shaderpacks 目錄。";
+"No Shader Packs" = "暫無光影包";
+"The dropped file could not be opened." = "無法開啟拖入的檔案。";

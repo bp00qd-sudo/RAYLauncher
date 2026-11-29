@@ -5,6 +5,7 @@ on:
 
 jobs:
   build:
+    if: github.repository == 'AngelAuraMC/Amethyst-iOS'
     name: Release build
     strategy:
       matrix:

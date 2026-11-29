@@ -284,3 +284,27 @@
 "controller_configurator.section.footer.menu_mappings" = "当鼠标未被锁定时，如在标题屏幕或暂停菜单中时绑定。";
 "controller_configurator.section.controller_style" = "手柄类型";
 "controller_configurator.section.footer.controller_style" = "在此配置器中显示不同的手柄按钮名称。";
+
+/* Shader pack import */
+"Shader Packs" = "光影管理";
+"Choose a shader pack file." = "请选择光影包文件。";
+"The ZIP contains an invalid path, duplicate entry, or password-protected entry." = "ZIP 含有无效路径、重复条目或受密码保护的条目。";
+"Expected either a valid pipeline.json or a shaders/ directory at the ZIP root." = "ZIP 根目录需要有效的 pipeline.json 或 shaders/ 目录。";
+"Cannot read pipeline.json." = "无法读取 pipeline.json。";
+"pipeline.json must contain a JSON object." = "pipeline.json 必须包含一个 JSON 对象。";
+"Only Metal 4 pack format version 1 is supported." = "仅支持 Metal 4 光影包格式第 1 版。";
+"The Metal 4 pack manifest has an invalid ID, entry point, or capability requirement." = "Metal 4 光影包的 ID、着色入口或能力要求无效。";
+"The Metal 4 pack requests an unrecognized rendering capability." = "Metal 4 光影包声明了无法识别的渲染能力。";
+"The manifest must name an existing .metallib or .metal file." = "清单必须指定包内已有的 .metallib 或 .metal 文件。";
+"The selected game's shader pack directory is unavailable." = "当前游戏的光影包目录不可用。";
+"Invalid ZIP." = "ZIP 文件无效。";
+"Imported %lu pack(s)." = "已导入 %lu 个光影包。";
+"Import Shader Packs" = "导入光影包";
+"Import" = "导入";
+"%@ (Built-in)" = "%@（内置）";
+"Metal 4 Native Packs" = "Metal 4 原生光影";
+"Iris Packs" = "Iris 光影";
+"All instances share native packs. Native rendering is pending device validation." = "所有实例共用原生包。原生渲染有待真机验证。";
+"Iris ZIP files are stored in this profile's shaderpacks directory." = "Iris ZIP 文件保存在当前配置的 shaderpacks 目录。";
+"No Shader Packs" = "暂无光影包";
+"The dropped file could not be opened." = "无法打开拖入的文件。";

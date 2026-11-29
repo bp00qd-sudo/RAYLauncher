@@ -347,6 +347,10 @@ payload: native dep_mg java jre assets
 	cp -R $(SOURCEDIR)/Natives/resources/en.lproj/LaunchScreen.storyboardc $(WORKINGDIR)/AngelAuraAmethyst.app/Base.lproj/ || exit 1
 	cp -R $(SOURCEDIR)/Natives/resources/* $(WORKINGDIR)/AngelAuraAmethyst.app/ || exit 1
 	cp $(WORKINGDIR)/*.dylib $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/ || exit 1
+	if [ '$(PLATFORM)' = '2' ] && [ -n "$(METAL4_DIST_DIR)" ]; then \
+		cp "$(METAL4_DIST_DIR)/libamethyst_metal4.dylib" "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/" || exit 1; \
+		cp "$(METAL4_DIST_DIR)/amethyst.sun-shadow.metal4pack" "$(WORKINGDIR)/AngelAuraAmethyst.app/" || exit 1; \
+	fi
 	cp -R $(SOURCEDIR)/JavaApp/libs/others/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
 	cp $(SOURCEDIR)/JavaApp/build/*.jar $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
 	cp -R $(SOURCEDIR)/JavaApp/libs/caciocavallo/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo || exit 1

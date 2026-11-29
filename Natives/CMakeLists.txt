@@ -153,6 +153,7 @@ add_executable(AngelAuraAmethyst
   LauncherPrefGameDirViewController.m
   LauncherPrefManageJREViewController.m
   LauncherProfileEditorViewController.m
+  ShaderPackImporter.m
   LauncherProfilesViewController.m
   LauncherSplitViewController.m
   MinecraftOptionUtils.m

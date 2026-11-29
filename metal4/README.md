@@ -1,0 +1,25 @@
+# Metal 4 与 Iris 开发验证
+
+启动器基线为官方 Amethyst-iOS `f98c413`。当前可构建独立 M0a 探针、Minecraft 26.3 Fabric 诊断模组和原生太阳阴影样包。启动器的实例设置可导入 Metal 4 和 Iris 光影包。
+
+## 构建
+
+GitHub Actions 的 **Metal 4 M0a** 工作流在 Xcode 26.2 和 Gradle 9.8.2 下构建。也可在 macOS 上执行以下命令。
+
+```sh
+bash scripts/select_xcode_26_2.sh
+python3 scripts/m0a_baseline.py --download depends/m0a
+bash metal4/m0a/build_ios.sh artifacts/m0a depends/m0a/MoltenVK-ios.tar
+bash metal4/build_ios.sh artifacts/metal4
+gradle -p metal4/fabric check build
+```
+
+为官方启动器构建 iOS IPA 时，将 `METAL4_DIST_DIR` 指向上一步的 `artifacts/metal4` 绝对路径。启动器会打包 JNI 诊断 dylib 和内置样包。
+
+## 真机验收
+
+用目标签名在 iPhone 16 上安装独立探针 IPA，分别运行 MetalFX、Vulkan 流水提交和 Vulkan 等待完成，分享三份报告。探针验证 2×／3× 超分、颜色与深度读回、槽位释放和缺失提交。记录 iOS 小版本、设备与签名方式。
+
+Minecraft 26.3 需要 iOS arm64 的 LWJGL 3.4.3 原生绑定及 SDL 3.4.14／UIKit 接入。官方启动器基线仍使用 GLFW。Prisma 的 SDL3 集成是参考，其打包版本为 LWJGL 3.4.1。3.4.3 的 `MemoryUtil` 初始化依赖旧 iOS dylib 缺少的 JNI 导出，`Upcalls` 也需要重新移植。因此待完整运行时可用后，再用固定的 Fabric、Sodium 和 Vitrail 版本进世界，采集 Fabric 诊断日志中的实际图形后端、Java、LWJGL 和模组版本。
+
+游戏内 Vulkan 帧发布、独占 Metal 呈现、Native MRT 与 Iris `final` 交接待实现。安全启动状态机的单元测试覆盖尝试残留、隔离规则和真实帧计数，实际游戏呈现与前后台事件仍待接入。
