@@ -7,6 +7,7 @@
 #import "LauncherPreferences.h"
 #import "MinecraftResourceDownloadTask.h"
 #import "MinecraftResourceUtils.h"
+#import "config.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 
@@ -321,8 +322,10 @@
 
 // Check if the account has permission to download
 - (BOOL)checkAccessWithDialog:(BOOL)show {
-    // for now
-    BOOL accessible = [BaseAuthenticator.current.authData[@"username"] hasPrefix:@"Demo."] || BaseAuthenticator.current.authData[@"xboxGamertag"] != nil;
+    BaseAuthenticator *account = BaseAuthenticator.current;
+    NSString *username = account.authData[@"username"];
+    BOOL localDownloadAllowed = CONFIG_ALLOW_LOCAL_DOWNLOADS && [account isKindOfClass:LocalAuthenticator.class] && username.length > 0;
+    BOOL accessible = localDownloadAllowed || [username hasPrefix:@"Demo."] || account.authData[@"xboxGamertag"] != nil;
     if (!accessible) {
         [self.progress cancel];
         if (show) {

@@ -58,7 +58,7 @@ jobs:
           java-version: '8'
       - name: Package and verify the SideStore development IPA
         run: |
-          gmake -j"$(sysctl -n hw.logicalcpu)" package PLATFORM=2 RELEASE=1 \
+          gmake -j"$(sysctl -n hw.logicalcpu)" package PLATFORM=2 RELEASE=1 ALLOW_LOCAL_DOWNLOADS=1 \
             BOOTJDK="$JAVA_HOME/bin" MINECRAFT26_DIST_DIR="$PWD/depends/minecraft26" \
             METAL4_DIST_DIR="$PWD/depends/metal4"
           mkdir -p artifacts/minecraft26

@@ -16,6 +16,7 @@ PLATFORM    ?= 2
 
 # Release vs Debug
 RELEASE ?= 0
+ALLOW_LOCAL_DOWNLOADS ?= 0
 
 # Check if running on github runner
 RUNNER ?= 0
@@ -270,6 +271,7 @@ native: dep_mg
 		-DCMAKE_C_FLAGS="-arch arm64" \
 		-DCONFIG_BRANCH="$(BRANCH)" \
 		-DCONFIG_COMMIT="$(COMMIT)" \
+		-DCONFIG_ALLOW_LOCAL_DOWNLOADS=$(ALLOW_LOCAL_DOWNLOADS) \
 		-DCONFIG_RELEASE=$(RELEASE) \
 		..
 

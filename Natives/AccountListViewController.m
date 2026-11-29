@@ -5,6 +5,7 @@
 #import "AFNetworking.h"
 #import "LauncherPreferences.h"
 #import "UIImageView+AFNetworking.h"
+#import "config.h"
 #import "ios_uikit_bridge.h"
 #import "utils.h"
 
@@ -160,7 +161,7 @@
 }
 
 - (void)actionLoginLocal:(UIView *)sender {
-    if (getPrefBool(@"warnings.local_warn")) {
+    if (!CONFIG_ALLOW_LOCAL_DOWNLOADS && getPrefBool(@"warnings.local_warn")) {
         setPrefBool(@"warnings.local_warn", NO);
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"login.warn.title.localmode", nil) message:localize(@"login.warn.message.localmode", nil) preferredStyle:UIAlertControllerStyleActionSheet];
         alert.popoverPresentationController.sourceView = sender;

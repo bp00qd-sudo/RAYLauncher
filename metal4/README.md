@@ -24,6 +24,8 @@ gradle -p metal4/fabric check build
 
 ## Minecraft 26.3 启动器真机验收
 
+开发 IPA 支持启动器本地账户下载。手动构建同类 IPA 时，给 `make package` 加上 `ALLOW_LOCAL_DOWNLOADS=1`。
+
 从 **Minecraft 26.3 iOS development IPA** 工作流同一次运行下载两个产物。解压 `raylauncher-minecraft26-dev-*` 后，把其中的 `RAYLauncher-Minecraft26-dev.ipa` 交给 SideStore。该 IPA 使用上游的 `org.angelauramc.amethyst` 标识，已有同标识的安装请先备份实例。`verification.json` 记录打包校验及 IPA 的 SHA-256。解压 `raylauncher-minecraft26-fabric-*` 后，把其中的 `amethyst-metal4-fabric-*.jar` 放入测试实例的 `mods/`。
 
 记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。启动器日志应记录 Java `25.0.4-internal-adhoc.ci.openjdk-25`、JIT 状态和 SDL3 与 LWJGL 共用的 Vulkan 加载器。每次退出并重新打开应用后再切换测试配置。
