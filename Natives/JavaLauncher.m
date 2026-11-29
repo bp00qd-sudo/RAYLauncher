@@ -134,10 +134,13 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         setenv("AME_MINECRAFT26", "1", 1);
         setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1", 1);
         setenv("SDL_VIDEO_DRIVER", "uikit", 1);
+        setenv("SDL_VULKAN_LIBRARY", [native26Path stringByAppendingPathComponent:@"libMoltenVK.dylib"].UTF8String, 1);
         __block NSString *sdlError = nil;
         void (^attachSDL)(void) = ^{
+            NSString *error = nil;
             RAYSDLPrepare(SurfaceViewController.surface,
-                          [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &sdlError);
+                          [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &error);
+            sdlError = error;
         };
         if (NSThread.isMainThread) {
             attachSDL();
@@ -150,7 +153,6 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             showDialog(localize(@"Error", nil), sdlError);
             return 1;
         }
-        setenv("SDL_VULKAN_LIBRARY", [native26Path stringByAppendingPathComponent:@"libMoltenVK.dylib"].UTF8String, 1);
     } else {
         unsetenv("AME_MINECRAFT26");
     }

@@ -37,7 +37,10 @@ static void (*sdlMouseWheel)(float, float);
 static void RAYSDLGrabChanged(bool grabbed) {
     if (isGrabbing != grabbed) {
         isGrabbing = grabbed;
-        [SurfaceViewController.surface.window.rootViewController performSelector:@selector(updateGrabState)];
+        UIViewController *controller = UIWindow.mainWindow.rootViewController;
+        if ([controller isKindOfClass:SurfaceViewController.class]) {
+            [(SurfaceViewController *)controller updateGrabState];
+        }
     }
 }
 
@@ -589,10 +592,16 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorEnter(
 */
 void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
     if (getenv("AME_MINECRAFT26")) {
-        CGFloat scale = SurfaceViewController.surface.layer.contentsScale;
-        if (sdlMouseMotion && scale > 0 && (!isGrabbing || event == ACTION_MOVE_MOTION)) {
-            sdlMouseMotion(event == ACTION_MOVE_MOTION, x / scale, y / scale);
-        }
+        void (^sendMotion)(void) = ^{
+            GameSurfaceView *view = SurfaceViewController.surface;
+            BOOL relative = event == ACTION_MOVE_MOTION && isGrabbing;
+            CGFloat scale = isGrabbing ? view.window.screen.scale : view.layer.contentsScale;
+            if (sdlMouseMotion && scale > 0 && (!isGrabbing || relative)) {
+                sdlMouseMotion(relative, x / scale, y / scale);
+            }
+        };
+        if (NSThread.isMainThread) sendMotion();
+        else dispatch_async(dispatch_get_main_queue(), sendMotion);
         return;
     }
     if (!GLFW_invoke_CursorPos || !isInputReady) return;
@@ -659,7 +668,11 @@ char getKeyModifiers(int key, int action) {
 
 void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
     if (getenv("AME_MINECRAFT26")) {
-        if (sdlKey) sdlKey(key == 0 ? scancode : RAYSDLScancode(key), action != 0);
+        void (^sendKey)(void) = ^{
+            if (sdlKey) sdlKey(key == 0 ? scancode : RAYSDLScancode(key), action != 0);
+        };
+        if (NSThread.isMainThread) sendKey();
+        else dispatch_async(dispatch_get_main_queue(), sendKey);
         return;
     }
     if (GLFW_invoke_Key && isInputReady) {
@@ -687,7 +700,11 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
     if (getenv("AME_MINECRAFT26")) {
         static const int sdlButtons[] = {1, 3, 2, 4, 5};
         if (sdlMouseButton && button >= 0 && button < (int)(sizeof(sdlButtons) / sizeof(sdlButtons[0]))) {
-            sdlMouseButton(sdlButtons[button], action != 0);
+            void (^sendButton)(void) = ^{
+                sdlMouseButton(sdlButtons[button], action != 0);
+            };
+            if (NSThread.isMainThread) sendButton();
+            else dispatch_async(dispatch_get_main_queue(), sendButton);
         }
         return;
     }
@@ -737,7 +754,11 @@ void CallbackBridge_nativeSendScreenSize(int width, int height) {
 
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset) {
     if (getenv("AME_MINECRAFT26")) {
-        if (sdlMouseWheel) sdlMouseWheel(xoffset, yoffset);
+        void (^sendScroll)(void) = ^{
+            if (sdlMouseWheel) sdlMouseWheel(xoffset, yoffset);
+        };
+        if (NSThread.isMainThread) sendScroll();
+        else dispatch_async(dispatch_get_main_queue(), sendScroll);
         return;
     }
     if (GLFW_invoke_Scroll && isInputReady) {

@@ -36,6 +36,7 @@ static GameSurfaceView* pojavWindow;
 }
 
 @property(nonatomic) NSDictionary* metadata;
+@property(nonatomic) BOOL didLaunchMinecraft;
 
 @property(nonatomic) TrackedTextField *inputTextField;
 @property(nonatomic) NSMutableArray* swipeableButtons;
@@ -274,12 +275,17 @@ static GameSurfaceView* pojavWindow;
         [self switchToExternalDisplay];
     }
 
-    [self launchMinecraft];
+    if (!minecraft26) [self launchMinecraft];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self setNeedsUpdateOfPrefersPointerLocked];
+    if (usesMinecraft26Runtime(self.metadata) && !self.didLaunchMinecraft) {
+        self.didLaunchMinecraft = YES;
+        [self updateSavedResolution];
+        [self launchMinecraft];
+    }
 }
 
 - (void)updateAudioSettings {
