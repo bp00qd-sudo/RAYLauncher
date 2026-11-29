@@ -17,11 +17,15 @@ function(lwjgl_target target)
 endfunction()
 
 file(GLOB core_sources "${core_main}/*.c" "${core_generated}/*.c")
-# SDL and MoltenVK do not use the desktop-only CGEvent API.
+# SDL and MoltenVK do not use the desktop-only CGEvent API. The Objective-C
+# runtime wrapper only needs declarations from the public iOS runtime header.
+file(READ "${core_generated}/macos/org_lwjgl_system_macosx_ObjCRuntime.c" objc_runtime)
+string(REPLACE "<objc/objc-runtime.h>" "<objc/runtime.h>" objc_runtime "${objc_runtime}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ObjCRuntime.c" "${objc_runtime}")
 add_library(lwjgl SHARED ${core_sources}
     "${core_generated}/macos/org_lwjgl_system_macosx_CoreFoundation.c"
     "${core_generated}/macos/org_lwjgl_system_macosx_DynamicLinkLoader.c"
-    "${core_generated}/macos/org_lwjgl_system_macosx_ObjCRuntime.c")
+    "${CMAKE_CURRENT_BINARY_DIR}/ObjCRuntime.c")
 lwjgl_target(lwjgl)
 target_include_directories(lwjgl PRIVATE "${LIBFFI_PREFIX}/include")
 target_link_libraries(lwjgl PRIVATE "${LIBFFI_PREFIX}/lib/libffi.a" "-framework CoreFoundation")
