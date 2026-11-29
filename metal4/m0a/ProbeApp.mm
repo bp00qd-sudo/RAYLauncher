@@ -3,9 +3,17 @@
 #import <atomic>
 #import <mutex>
 
-#import "MetalFXProbe.h"
 #import "ProbeLog.h"
+#if defined(AME_MSL41_PROBE)
+#import "MSLProbe.h"
+static NSString *const probeTitle = @"Amethyst MSL 4.1";
+static NSString *const probeLogPrefix = @"MSL41";
+#else
+#import "MetalFXProbe.h"
 #import "VulkanMetalProbe.h"
+static NSString *const probeTitle = @"Amethyst M0a";
+static NSString *const probeLogPrefix = @"M0a";
+#endif
 
 static std::atomic_bool probeRunningInForeground{false};
 static std::mutex probeLogMutex;
@@ -36,7 +44,7 @@ static NSURL *OpenProbeLog(NSString *mode) {
     formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
     formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
     formatter.dateFormat = @"yyyyMMdd-HHmmss'Z'";
-    NSString *fileName = [NSString stringWithFormat:@"M0a-%@-%@-%@.log",
+    NSString *fileName = [NSString stringWithFormat:@"%@-%@-%@-%@.log", probeLogPrefix,
         [formatter stringFromDate:NSDate.date], mode, NSUUID.UUID.UUIDString];
     NSURL *url = [documents URLByAppendingPathComponent:fileName];
     if (![NSData.data writeToURL:url options:NSDataWritingWithoutOverwriting error:&error]) {
@@ -69,8 +77,8 @@ static NSString *FinishProbeLog(NSURL *url, NSError **error) {
         [probeMessages addObject:[NSString stringWithFormat:@"日志保存失败。%@", probeLogError.localizedDescription]];
     }
     if (url) {
-        [probeMessages addObject:[NSString stringWithFormat:@"文件 → 我的 iPhone 或 iPad → Amethyst M0a → %@",
-            url.lastPathComponent]];
+        [probeMessages addObject:[NSString stringWithFormat:@"文件 → 我的 iPhone 或 iPad → %@ → %@",
+            probeTitle, url.lastPathComponent]];
     }
     NSString *report = [probeMessages componentsJoinedByString:@"\n"];
     *error = probeLogError;
@@ -119,13 +127,15 @@ void AmethystM0Log(NSString *format, ...) {
     controller.view.backgroundColor = UIColor.systemBackgroundColor;
 
     UILabel *title = [UILabel new];
-    title.text = @"Amethyst M0a";
+    title.text = probeTitle;
     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleLargeTitle];
     title.adjustsFontForContentSizeCategory = YES;
 
+#if !defined(AME_MSL41_PROBE)
     self.mode = [[UISegmentedControl alloc] initWithItems:@[@"MetalFX", @"Vulkan 流水提交", @"Vulkan 等待完成"]];
     self.mode.selectedSegmentIndex = 0;
     self.mode.accessibilityLabel = @"探针模式";
+#endif
     self.run = [UIButton buttonWithType:UIButtonTypeSystem];
     self.run.configuration = [UIButtonConfiguration filledButtonConfiguration];
     [self.run setTitle:@"运行 GPU 探针" forState:UIControlStateNormal];
@@ -139,12 +149,13 @@ void AmethystM0Log(NSString *format, ...) {
     self.report.editable = NO;
     self.report.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     self.report.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.report.text = @"运行期间请保持应用在前台。日志保存在「文件」App 的 Amethyst M0a 文件夹。";
+    self.report.text = [NSString stringWithFormat:@"运行期间请保持应用在前台。日志保存在「文件」App 的 %@ 文件夹。", probeTitle];
     self.report.accessibilityLabel = @"探针报告";
 
     UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[self.run, self.share]];
     actions.spacing = 12;
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, self.mode, actions, self.report]];
+    NSArray<UIView *> *sections = self.mode ? @[title, self.mode, actions, self.report] : @[title, actions, self.report];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:sections];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -169,28 +180,43 @@ void AmethystM0Log(NSString *format, ...) {
     self.share.enabled = NO;
     self.reportFileURL = nil;
     self.report.text = @"正在运行 GPU 探针。";
+#if !defined(AME_MSL41_PROBE)
     const NSInteger mode = self.mode.selectedSegmentIndex;
+#endif
     NSString *os = NSProcessInfo.processInfo.operatingSystemVersionString;
     NSBundle *bundle = NSBundle.mainBundle;
     probeRunningInForeground.store(true);
     dispatch_group_async(self.work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
+#if defined(AME_MSL41_PROBE)
+            NSString *modeName = @"compare";
+            NSString *name = @"MSL 4.0 / 4.1";
+#else
             NSString *modeName = @[@"MetalFX", @"Vulkan-pipelined", @"Vulkan-wait-for-producer"][mode];
+            NSString *name = @[@"MetalFX", @"Vulkan pipelined", @"Vulkan wait-for-producer"][mode];
+#endif
             NSURL *logURL = OpenProbeLog(modeName);
             struct utsname device = {};
             uname(&device);
-            AmethystM0Log(@"[M0a] %@ | %s | %@ | build %@ | Xcode %@ | SDK %@",
-                          NSDate.date, device.machine, os, bundle.infoDictionary[@"ProbeRevision"],
+            AmethystM0Log(@"[%@] %@ | %s | %@ | build %@ | Xcode %@ | SDK %@",
+                          probeLogPrefix, NSDate.date, device.machine, os, bundle.infoDictionary[@"ProbeRevision"],
                           bundle.infoDictionary[@"DTXcodeBuild"], bundle.infoDictionary[@"DTSDKName"]);
-            NSString *name = @[@"MetalFX", @"Vulkan pipelined", @"Vulkan wait-for-producer"][mode];
             int status = -1;
             if (AmethystM0ShouldRun()) {
-                AmethystM0Log(@"[M0a] Running %@", name);
+                AmethystM0Log(@"[%@] Running %@", probeLogPrefix, name);
+#if defined(AME_MSL41_PROBE)
+                status = AmethystRunMSLProbe();
+#else
                 status = mode == 0 ? AmethystRunMetalFXProbe() : AmethystRunVulkanMetalProbe(mode == 2);
+#endif
             }
             BOOL interrupted = !probeRunningInForeground.exchange(false);
+#if defined(AME_MSL41_PROBE)
+            BOOL canRepeat = status >= 0;
+#else
             BOOL canRepeat = mode == 0 ? status >= 0 : status < 2;
-            AmethystM0Log(@"[M0a] %@ status=%d interrupted=%@", name, status, interrupted ? @"yes" : @"no");
+#endif
+            AmethystM0Log(@"[%@] %@ status=%d interrupted=%@", probeLogPrefix, name, status, interrupted ? @"yes" : @"no");
             if (!canRepeat) AmethystM0Log(@"请关闭应用后重新打开再运行探针。");
             NSError *logError = nil;
             NSString *report = FinishProbeLog(logURL, &logError);

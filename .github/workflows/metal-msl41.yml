@@ -1,0 +1,28 @@
+name: Metal MSL 4.1
+
+on:
+  push:
+    paths:
+      - 'metal4/m0a/ProbeApp.mm'
+      - 'metal4/m0a/ProbeLog.h'
+      - 'metal4/m0a/Info.plist'
+      - 'metal4/m0a/MSLProbe.*'
+      - 'metal4/m0a/build_msl41_ios.sh'
+      - 'metal4/packs/amethyst.sun-shadow/lighting.metal'
+      - '.github/workflows/metal-msl41.yml'
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27.2
+        run: sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+      - name: Build and verify the iOS arm64 MSL probe
+        run: bash metal4/m0a/build_msl41_ios.sh artifacts/msl41
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raylauncher-msl41-${{ github.sha }}
+          path: artifacts/msl41/AmethystMSL41-unsigned.ipa
+          if-no-files-found: error
