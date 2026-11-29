@@ -1,0 +1,93 @@
+name: Minecraft 26.3 iOS development IPA
+
+on:
+  push:
+    paths:
+      - 'JavaApp/**'
+      - 'Natives/**'
+      - 'metal4/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - '.gitmodules'
+      - 'entitlements.sideload.xml'
+      - '.github/workflows/minecraft26-ios.yml'
+  pull_request:
+    paths:
+      - 'JavaApp/**'
+      - 'Natives/**'
+      - 'metal4/**'
+      - 'scripts/**'
+      - 'Makefile'
+      - '.gitmodules'
+      - 'entitlements.sideload.xml'
+      - '.github/workflows/minecraft26-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Select Xcode 26.2
+        run: bash scripts/select_xcode_26_2.sh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8'
+      - name: Install build tools
+        run: brew install make ldid ninja autoconf automake libtool pkgconf
+      - name: Build verified launcher runtime
+        run: |
+          cache="$PWD/depends/m0a"
+          runtime="$PWD/depends/minecraft26"
+          python3 scripts/m0a_baseline.py --download "$cache"
+          bash metal4/runtime/build_ios.sh "$runtime/native" "$cache/MoltenVK-ios.tar" "$JAVA_HOME"
+          python3 scripts/m0a_baseline.py --stage-runtime "$runtime" --cache "$cache"
+          bash metal4/build_ios.sh "$PWD/depends/metal4"
+          mkdir -p depends/java-25-openjdk
+          tar -xJf "$runtime/jre25-ios-arm64-20260710-release.tar.xz" -C depends/java-25-openjdk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '8'
+      - name: Package and verify the SideStore development IPA
+        run: |
+          gmake -j"$(sysctl -n hw.logicalcpu)" package PLATFORM=2 RELEASE=1 \
+            BOOTJDK="$JAVA_HOME/bin" MINECRAFT26_DIST_DIR="$PWD/depends/minecraft26" \
+            METAL4_DIST_DIR="$PWD/depends/metal4"
+          mkdir -p artifacts/minecraft26
+          mv artifacts/org.angelauramc.amethyst-1.0-ios.ipa artifacts/minecraft26/RAYLauncher-Minecraft26-dev.ipa
+          python3 scripts/verify_minecraft26_ipa.py artifacts/minecraft26/RAYLauncher-Minecraft26-dev.ipa \
+            --runtime depends/minecraft26 --report artifacts/minecraft26/verification.json
+          python3 scripts/m0a_baseline.py > artifacts/minecraft26/baseline.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raylauncher-minecraft26-dev-${{ github.sha }}
+          path: artifacts/minecraft26/*
+          if-no-files-found: error
+
+  fabric:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25.0.5+8'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.8.2'
+      - name: Build and test Fabric diagnostics
+        working-directory: metal4/fabric
+        run: gradle check build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raylauncher-minecraft26-fabric-${{ github.sha }}
+          path: metal4/fabric/build/libs/amethyst-metal4-fabric-*.jar
+          if-no-files-found: error
