@@ -346,7 +346,8 @@ bool createImage(Probe &probe, Image &output, const ImageFormat &format) {
     return true;
 }
 
-bool createTimelineSemaphore(Probe &probe, VkSemaphore &output, id<MTLSharedEvent> __strong &event) {
+bool createTimelineSemaphore(Probe &probe, VkSemaphore &output, id<MTLSharedEvent> __strong &event,
+                             size_t slotIndex, const char *role) {
     VkExportMetalObjectCreateInfoEXT exportInfo{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
     exportInfo.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT;
     VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -361,26 +362,39 @@ bool createTimelineSemaphore(Probe &probe, VkSemaphore &output, id<MTLSharedEven
     eventInfo.semaphore = output;
     exportObject(probe, &eventInfo);
     event = eventInfo.mtlSharedEvent;
-    if (!event || event.device != probe.metalDevice || event.signaledValue != 0) {
-        AmethystM0Log(@"[M0a Vulkan/Metal] Vulkan timeline semaphore did not export a new shared event");
+    if (!event) {
+        AmethystM0Log(@"[M0a Vulkan/Metal] Slot %zu %s timeline export returned nil MTLSharedEvent", slotIndex, role);
         return false;
     }
-    return true;
+    // MTLEvent.device may be nil for an MTLSharedEvent. Synchronization is verified
+    // by Vulkan and Metal observing each other's timeline values and the GPU readback.
+    uint64_t vulkanValue;
+    if (!check(vkGetSemaphoreCounterValue(probe.device, output, &vulkanValue), "vkGetSemaphoreCounterValue")) {
+        return false;
+    }
+    const uint64_t metalValue = event.signaledValue;
+    AmethystM0Log(@"[M0a Vulkan/Metal] Slot %zu %s shared event exported, initial Vulkan=%llu Metal=%llu",
+                  slotIndex, role, (unsigned long long)vulkanValue, (unsigned long long)metalValue);
+    return vulkanValue == 0 && metalValue == 0;
 }
 
 bool prepare(Probe &probe) {
     if (!openDevice(probe) || !openMetal(probe)) {
         return false;
     }
-    for (Slot &slot : probe.slots) {
+    for (size_t slotIndex = 0; slotIndex < probe.slots.size(); ++slotIndex) {
+        Slot &slot = probe.slots[slotIndex];
         for (size_t i = 0; i < kFormatCount; ++i) {
             if (!createImage(probe, slot.images[i], kFormats[i])) {
                 return false;
             }
         }
-        if (!createTimelineSemaphore(probe, slot.ready, slot.readyEvent) ||
-            !createTimelineSemaphore(probe, slot.released, slot.releasedEvent) ||
-            slot.readyEvent == slot.releasedEvent) {
+        if (!createTimelineSemaphore(probe, slot.ready, slot.readyEvent, slotIndex, "ready") ||
+            !createTimelineSemaphore(probe, slot.released, slot.releasedEvent, slotIndex, "release")) {
+            return false;
+        }
+        if (slot.readyEvent == slot.releasedEvent) {
+            AmethystM0Log(@"[M0a Vulkan/Metal] Slot %zu exported the same event for ready and release", slotIndex);
             return false;
         }
     }

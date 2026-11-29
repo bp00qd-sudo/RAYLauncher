@@ -18,7 +18,7 @@ gradle -p metal4/fabric check build
 
 ## 真机验收
 
-用目标签名在 iPhone 16 上安装独立探针 IPA，分别运行 MetalFX、Vulkan 流水提交和 Vulkan 等待完成，分享三份报告。探针验证 2×／3× 超分、颜色与深度读回、槽位释放和缺失提交。记录 iOS 小版本、设备与签名方式。
+用目标签名在 iPhone 16 上安装独立探针 IPA，分别运行 MetalFX、Vulkan 流水提交和 Vulkan 等待完成。每次运行会把 UTF-8 `.log` 写入应用的 Documents。可在「文件 → 浏览 → 我的 iPhone → Amethyst M0a」找到日志，或在探针界面点「分享日志」导出文件。探针验证 2×／3× 超分、颜色与深度读回、槽位释放和缺失提交。报告记录 iOS 小版本和设备型号，验收记录另附签名方式。
 
 Minecraft 26.3 需要 iOS arm64 的 LWJGL 3.4.3 原生绑定及 SDL 3.4.14／UIKit 接入。官方启动器基线仍使用 GLFW。Prisma 的 SDL3 集成是参考，其打包版本为 LWJGL 3.4.1。3.4.3 的 `MemoryUtil` 初始化依赖旧 iOS dylib 缺少的 JNI 导出，`Upcalls` 也需要重新移植。因此待完整运行时可用后，再用固定的 Fabric、Sodium 和 Vitrail 版本进世界，采集 Fabric 诊断日志中的实际图形后端、Java、LWJGL 和模组版本。
 
