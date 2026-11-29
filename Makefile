@@ -353,6 +353,13 @@ payload: native dep_mg java jre assets
 	fi
 	cp -R $(SOURCEDIR)/JavaApp/libs/others/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
 	cp $(SOURCEDIR)/JavaApp/build/*.jar $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
+	if [ '$(PLATFORM)' = '2' ] && [ -n "$(MINECRAFT26_DIST_DIR)" ]; then \
+		APP="$(WORKINGDIR)/AngelAuraAmethyst.app"; \
+		mkdir -p "$$APP/libs/minecraft26" "$$APP/Frameworks/minecraft26" "$$APP/minecraft26-licenses"; \
+		cp "$(MINECRAFT26_DIST_DIR)"/java/*.jar "$(MINECRAFT26_DIST_DIR)/runtime.json" "$$APP/libs/minecraft26/" || exit 1; \
+		cp "$(MINECRAFT26_DIST_DIR)"/native/*.dylib "$$APP/Frameworks/minecraft26/" || exit 1; \
+		cp -R "$(MINECRAFT26_DIST_DIR)/native/licenses/." "$$APP/minecraft26-licenses/" || exit 1; \
+	fi
 	cp -R $(SOURCEDIR)/JavaApp/libs/caciocavallo/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo || exit 1
 	cp -R $(SOURCEDIR)/JavaApp/libs/caciocavallo17/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo17 || exit 1
 	$(call METHOD_DIRCHECK,$(OUTPUTDIR)/Payload)

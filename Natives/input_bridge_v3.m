@@ -25,6 +25,128 @@
 
 #include "JavaLauncher.h"
 
+// SDL is bundled only in the Minecraft 26.3 IPA.
+static void (*sdlResize)(void);
+static void (*sdlFocus)(bool);
+static void (*sdlKey)(int, bool);
+static void (*sdlText)(const char *);
+static void (*sdlMouseMotion)(bool, float, float);
+static void (*sdlMouseButton)(int, bool);
+static void (*sdlMouseWheel)(float, float);
+
+static void RAYSDLGrabChanged(bool grabbed) {
+    if (isGrabbing != grabbed) {
+        isGrabbing = grabbed;
+        [SurfaceViewController.surface.window.rootViewController performSelector:@selector(updateGrabState)];
+    }
+}
+
+BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error) {
+    if (!view.window || ![view.layer isKindOfClass:CAMetalLayer.class]) {
+        *error = @"Minecraft 26.3 needs an attached Metal game view.";
+        return NO;
+    }
+
+    void *library = dlopen(libraryPath.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
+    if (!library) {
+        *error = [NSString stringWithFormat:@"Could not load SDL 3.4.14: %s", dlerror()];
+        return NO;
+    }
+
+    void (*attach)(void *, void (*)(bool)) = dlsym(library, "RAYSDL_AttachView");
+    void (*mainReady)(void) = dlsym(library, "SDL_SetMainReady");
+    sdlResize = dlsym(library, "RAYSDL_Resize");
+    sdlFocus = dlsym(library, "RAYSDL_Focus");
+    sdlKey = dlsym(library, "RAYSDL_Key");
+    sdlText = dlsym(library, "RAYSDL_Text");
+    sdlMouseMotion = dlsym(library, "RAYSDL_MouseMotion");
+    sdlMouseButton = dlsym(library, "RAYSDL_MouseButton");
+    sdlMouseWheel = dlsym(library, "RAYSDL_MouseWheel");
+    if (!attach || !mainReady || !sdlResize || !sdlFocus || !sdlKey || !sdlText ||
+        !sdlMouseMotion || !sdlMouseButton || !sdlMouseWheel) {
+        // Keep the image loaded so any resolved pointers remain valid.
+        *error = @"The bundled SDL is missing the RAYLauncher UIKit bridge.";
+        return NO;
+    }
+    mainReady();
+    attach((__bridge void *)view, RAYSDLGrabChanged);
+    return YES;
+}
+
+void RAYSDLSetFocus(BOOL active) {
+    if (getenv("AME_MINECRAFT26") && sdlFocus) sdlFocus(active);
+}
+
+BOOL RAYSDLSubmitText(NSString *text) {
+    if (!getenv("AME_MINECRAFT26") || !sdlText) return NO;
+    if (text.length && [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound) {
+        sdlText(text.UTF8String);
+    }
+    return YES;
+}
+
+static int RAYSDLScancode(int key) {
+    // SDL scancodes follow the USB HID keyboard usage page.
+    if (key >= GLFW_KEY_A && key <= GLFW_KEY_Z) return 4 + key - GLFW_KEY_A;
+    if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) return 30 + key - GLFW_KEY_1;
+    if (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F12) return 58 + key - GLFW_KEY_F1;
+    if (key >= GLFW_KEY_F13 && key <= GLFW_KEY_F24) return 104 + key - GLFW_KEY_F13;
+    if (key >= GLFW_KEY_NUMPAD_1 && key <= GLFW_KEY_NUMPAD_9) return 89 + key - GLFW_KEY_NUMPAD_1;
+
+    switch (key) {
+        case GLFW_KEY_0: return 39;
+        case GLFW_KEY_ENTER: return 40;
+        case GLFW_KEY_ESCAPE: return 41;
+        case GLFW_KEY_BACKSPACE: return 42;
+        case GLFW_KEY_TAB: return 43;
+        case GLFW_KEY_SPACE: return 44;
+        case GLFW_KEY_MINUS: return 45;
+        case GLFW_KEY_EQUAL: return 46;
+        case GLFW_KEY_LEFT_BRACKET: return 47;
+        case GLFW_KEY_RIGHT_BRACKET: return 48;
+        case GLFW_KEY_BACKSLASH: return 49;
+        case GLFW_KEY_SEMICOLON: return 51;
+        case GLFW_KEY_APOSTROPHE: return 52;
+        case GLFW_KEY_GRAVE_ACCENT: return 53;
+        case GLFW_KEY_COMMA: return 54;
+        case GLFW_KEY_PERIOD: return 55;
+        case GLFW_KEY_SLASH: return 56;
+        case GLFW_KEY_CAPS_LOCK: return 57;
+        case GLFW_KEY_PRINT_SCREEN: return 70;
+        case GLFW_KEY_SCROLL_LOCK: return 71;
+        case GLFW_KEY_PAUSE: return 72;
+        case GLFW_KEY_INSERT: return 73;
+        case GLFW_KEY_HOME: return 74;
+        case GLFW_KEY_PAGE_UP: return 75;
+        case GLFW_KEY_DELETE: return 76;
+        case GLFW_KEY_END: return 77;
+        case GLFW_KEY_PAGE_DOWN: return 78;
+        case GLFW_KEY_DPAD_RIGHT: return 79;
+        case GLFW_KEY_DPAD_LEFT: return 80;
+        case GLFW_KEY_DPAD_DOWN: return 81;
+        case GLFW_KEY_DPAD_UP: return 82;
+        case GLFW_KEY_NUM_LOCK: return 83;
+        case GLFW_KEY_NUMPAD_DIVIDE: return 84;
+        case GLFW_KEY_NUMPAD_MULTIPLY: return 85;
+        case GLFW_KEY_NUMPAD_SUBTRACT: return 86;
+        case GLFW_KEY_NUMPAD_ADD: return 87;
+        case GLFW_KEY_NUMPAD_ENTER: return 88;
+        case GLFW_KEY_NUMPAD_0: return 98;
+        case GLFW_KEY_NUMPAD_DECIMAL: return 99;
+        case GLFW_KEY_MENU: return 101;
+        case GLFW_KEY_NUMPAD_EQUAL: return 103;
+        case GLFW_KEY_LEFT_CONTROL: return 224;
+        case GLFW_KEY_LEFT_SHIFT: return 225;
+        case GLFW_KEY_LEFT_ALT: return 226;
+        case GLFW_KEY_LEFT_SUPER: return 227;
+        case GLFW_KEY_RIGHT_CONTROL: return 228;
+        case GLFW_KEY_RIGHT_SHIFT: return 229;
+        case GLFW_KEY_RIGHT_ALT: return 230;
+        case GLFW_KEY_RIGHT_SUPER: return 231;
+        default: return 0;
+    }
+}
+
 jint (*orig_ProcessImpl_forkAndExec)(JNIEnv *env, jobject process, jint mode, jbyteArray helperpath, jbyteArray prog, jbyteArray argBlock, jint argc, jbyteArray envBlock, jint envc, jbyteArray dir, jintArray std_fds, jboolean redirectErrorStream);
 jlong (*orig_ProcessHandleImpl_isAlive0)(JNIEnv *env, jclass clazz, jlong jpid);
 
@@ -223,8 +345,8 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     JNIEnv *env;
     (*runtimeJavaVMPtr)->GetEnv(runtimeJavaVMPtr, (void **)&env, JNI_VERSION_1_4);
     registerOpenHandler(env);
-    if (!getenv("AME_SKIP_JNI_GLFW")) {
-        runtimeJNIEnvPtr = env;
+    runtimeJNIEnvPtr = env;
+    if (!getenv("AME_SKIP_JNI_GLFW") && !getenv("AME_MINECRAFT26")) {
         JNI_OnLoadGLFW();
     }
 
@@ -466,6 +588,13 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorEnter(
 }
 */
 void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
+    if (getenv("AME_MINECRAFT26")) {
+        CGFloat scale = SurfaceViewController.surface.layer.contentsScale;
+        if (sdlMouseMotion && scale > 0 && (!isGrabbing || event == ACTION_MOVE_MOTION)) {
+            sdlMouseMotion(event == ACTION_MOVE_MOTION, x / scale, y / scale);
+        }
+        return;
+    }
     if (!GLFW_invoke_CursorPos || !isInputReady) return;
 
     switch (event) {
@@ -529,6 +658,10 @@ char getKeyModifiers(int key, int action) {
 }
 
 void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
+    if (getenv("AME_MINECRAFT26")) {
+        if (sdlKey) sdlKey(key == 0 ? scancode : RAYSDLScancode(key), action != 0);
+        return;
+    }
     if (GLFW_invoke_Key && isInputReady) {
         keyDownBuffer[MAX(0, key-31)]=(jbyte)action;
         if (mods == 0) {
@@ -551,6 +684,13 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
 }
 
 void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
+    if (getenv("AME_MINECRAFT26")) {
+        static const int sdlButtons[] = {1, 3, 2, 4, 5};
+        if (sdlMouseButton && button >= 0 && button < (int)(sizeof(sdlButtons) / sizeof(sdlButtons[0]))) {
+            sdlMouseButton(sdlButtons[button], action != 0);
+        }
+        return;
+    }
     if (isInputReady) {
         if (button == -1) {
         } else if (GLFW_invoke_MouseButton) {
@@ -570,7 +710,11 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
 void CallbackBridge_nativeSendScreenSize(int width, int height) {
     windowWidth = width;
     windowHeight = height;
-    
+    if (getenv("AME_MINECRAFT26")) {
+        if (sdlResize) sdlResize();
+        return;
+    }
+
     if (isInputReady) {
         if (GLFW_invoke_FramebufferSize) {
             if (isUseStackQueueCall) {
@@ -592,6 +736,10 @@ void CallbackBridge_nativeSendScreenSize(int width, int height) {
 }
 
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset) {
+    if (getenv("AME_MINECRAFT26")) {
+        if (sdlMouseWheel) sdlMouseWheel(xoffset, yoffset);
+        return;
+    }
     if (GLFW_invoke_Scroll && isInputReady) {
         if (isUseStackQueueCall) {
             sendDataFloat(EVENT_TYPE_SCROLL, xoffset, yoffset, 0, 0);

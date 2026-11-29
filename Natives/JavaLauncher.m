@@ -17,10 +17,17 @@
 #import "MinecraftOptionUtils.h"
 #import "PLLogOutputView.h"
 #import "PLProfiles.h"
+#import "SurfaceViewController.h"
 
 #define fm NSFileManager.defaultManager
 
 extern char **environ;
+
+BOOL usesMinecraft26Runtime(id target) {
+    if (![target isKindOfClass:NSDictionary.class]) return NO;
+    NSString *version = target[@"amethystBaseVersion"] ?: target[@"inheritsFrom"] ?: target[@"id"];
+    return [version isEqualToString:@"26.3"];
+}
 
 BOOL validateVirtualMemorySpace(size_t size) {
     size <<= 20; // convert to MB
@@ -105,6 +112,49 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     init_loadDefaultEnv();
     init_loadCustomEnv();
 
+    const BOOL minecraft26 = usesMinecraft26Runtime(launchTarget);
+    NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+    NSString *librariesPath = [bundlePath stringByAppendingPathComponent:@"libs"];
+    NSString *java26Path = [librariesPath stringByAppendingPathComponent:@"minecraft26"];
+    NSString *frameworksPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
+    NSString *native26Path = [frameworksPath stringByAppendingPathComponent:@"minecraft26"];
+    if (minecraft26) {
+        if (@available(iOS 26.0, *)) {
+            if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
+                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]]) {
+                UIKit_returnToSplitView();
+                showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires the RAYLauncher iOS runtime build.");
+                return 1;
+            }
+        } else {
+            UIKit_returnToSplitView();
+            showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires iOS 26 or later in RAYLauncher.");
+            return 1;
+        }
+        setenv("AME_MINECRAFT26", "1", 1);
+        setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1", 1);
+        setenv("SDL_VIDEO_DRIVER", "uikit", 1);
+        __block NSString *sdlError = nil;
+        void (^attachSDL)(void) = ^{
+            RAYSDLPrepare(SurfaceViewController.surface,
+                          [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &sdlError);
+        };
+        if (NSThread.isMainThread) {
+            attachSDL();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), attachSDL);
+        }
+        if (sdlError) {
+            NSLog(@"[AmethystM0a] SDL setup failed: %@", sdlError);
+            UIKit_returnToSplitView();
+            showDialog(localize(@"Error", nil), sdlError);
+            return 1;
+        }
+        setenv("SDL_VULKAN_LIBRARY", [native26Path stringByAppendingPathComponent:@"libMoltenVK.dylib"].UTF8String, 1);
+    } else {
+        unsetenv("AME_MINECRAFT26");
+    }
+
     DeviceGetJITFlags(YES); // refresh JIT flags right after loading env
     BOOL requiresTXMWorkaround = DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM);
     BOOL jit26AlwaysAttached = getPrefBool(@"debug.debug_always_attached_jit");
@@ -155,7 +205,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     if ([launchTarget isKindOfClass:NSDictionary.class]) {
         // Get preferred Java version from current profile
         int preferredJavaVersion = [PLProfiles resolveKeyForCurrentProfile:@"javaVersion"].intValue;
-        if (preferredJavaVersion > 0) {
+        if (!minecraft26 && preferredJavaVersion > 0) {
             if (minVersion > preferredJavaVersion) {
                 NSLog(@"[JavaLauncher] Profile's preferred Java version (%d) does not meet the minimum version (%d), dropping request", preferredJavaVersion, minVersion);
             } else {
@@ -184,7 +234,14 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         launchJar = YES;
     }
     NSLog(@"[JavaLauncher] Looking for Java %d or later", minVersion);
-    NSString *javaHome = getSelectedJavaHome(defaultJRETag, minVersion);
+    NSString *javaHome = minecraft26
+        ? [bundlePath stringByAppendingPathComponent:@"java_runtimes/java-25-openjdk"]
+        : getSelectedJavaHome(defaultJRETag, minVersion);
+    if (minecraft26 && ![fm fileExistsAtPath:[javaHome stringByAppendingPathComponent:@"lib/server/libjvm.dylib"]]) {
+        UIKit_returnToSplitView();
+        showDialog(localize(@"Error", nil), @"The bundled iOS Java 25 runtime is missing.");
+        return 1;
+    }
 
     if (javaHome == nil) {
         UIKit_returnToSplitView();
@@ -227,6 +284,10 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
 
     // Setup options.txt
     [MinecraftOptionUtils setupOptionsAtGameDir:gameDir];
+    if (minecraft26) {
+        [MinecraftOptionUtils.sharedInstance setKey:@"preferredGraphicsBackend" value:@"\"vulkan\""];
+        [MinecraftOptionUtils.sharedInstance save];
+    }
     
     int margc = -1;
     const char *margv[1000];
@@ -238,7 +299,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
     margv[++margc] = "-Xms128M";
     margv[++margc] = [NSString stringWithFormat:@"-Xmx%dM", allocmem].UTF8String;
-    margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@/Frameworks", NSBundle.mainBundle.bundlePath].UTF8String;
+    NSString *nativePath = minecraft26 ? [NSString stringWithFormat:@"%@:%@", native26Path, frameworksPath] : frameworksPath;
+    margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@", nativePath].UTF8String;
     margv[++margc] = [NSString stringWithFormat:@"-Duser.dir=%@", gameDir].UTF8String;
     margv[++margc] = [NSString stringWithFormat:@"-Duser.home=%s", getenv("AME_HOME")].UTF8String;
     margv[++margc] = [NSString stringWithFormat:@"-Duser.timezone=%@", NSTimeZone.localTimeZone.name].UTF8String;
@@ -250,7 +312,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
 
     // Preset OpenGL libname
     const char *glLibName = getenv("RENDERER");
-    if (glLibName) {
+    if (!minecraft26 && glLibName) {
         if (!strcmp(glLibName, "auto")) {
             // workaround only applies to 1.20.2+
             glLibName = RENDERER_NAME_MTL_ANGLE;
@@ -258,7 +320,6 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%s", glLibName].UTF8String;
     }
 
-    NSString *librariesPath = [NSString stringWithFormat:@"%@/libs", NSBundle.mainBundle.bundlePath];
     margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/patchjna_agent.jar=", librariesPath].UTF8String;
     if(getPrefBool(@"general.cosmetica")) {
         margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/arc_dns_injector.jar=23.95.137.176", librariesPath].UTF8String;
@@ -356,9 +417,52 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
 
     init_loadCustomJvmFlags(&margc, (const char **)margv);
+    if (minecraft26) {
+        margv[++margc] = "--enable-native-access=ALL-UNNAMED";
+        margv[++margc] = "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED";
+        margv[++margc] = "-XX:StackShadowPages=32";
+        margv[++margc] = "-XX:+MirrorMappedCodeCache";
+        margv[++margc] = "-XX:-UseCompressedClassPointers";
+        margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@", nativePath].UTF8String;
+        margv[++margc] = "-Dorg.lwjgl.system.allocator=system";
+        margv[++margc] = "-Dorg.lwjgl.vulkan.explicitInit=true";
+        margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", native26Path].UTF8String;
+        NSDictionary<NSString *, NSString *> *providers = @{
+            @"org.lwjgl.libname": @"liblwjgl.dylib",
+            @"org.lwjgl.vulkan.libname": @"libMoltenVK.dylib",
+            @"org.lwjgl.sdl.libname": @"libSDL3.dylib",
+            @"org.lwjgl.openal.libname": @"libopenal.dylib",
+            @"org.lwjgl.freetype.libname": @"libfreetype.dylib",
+            @"org.lwjgl.shaderc.libname": @"libshaderc.dylib",
+            @"org.lwjgl.spvc.libname": @"libspirv-cross.dylib",
+        };
+        for (NSString *key in providers) {
+            NSString *library = [native26Path stringByAppendingPathComponent:providers[key]];
+            margv[++margc] = [NSString stringWithFormat:@"-D%@=%@", key, library].UTF8String;
+        }
+        margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%@/libmobileglues.dylib", frameworksPath].UTF8String;
+        NSLog(@"[AmethystM0a] launcher iOS=%@ Java=%@ JIT=%d MirrorMappedCodeCache=1 get-task-allow=%d increased-memory-limit=%d extended-virtual-addressing=%d",
+              NSProcessInfo.processInfo.operatingSystemVersionString, javaHome, isJITEnabled(true),
+              getEntitlementValue(@"get-task-allow"),
+              getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit"),
+              getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing"));
+    }
     NSLog(@"[Init] Found JLI lib");
 
     NSString *classpath = [NSString stringWithFormat:@"%@/*", librariesPath];
+    if (minecraft26) {
+        NSMutableArray<NSString *> *jars = [NSMutableArray array];
+        for (NSString *directory in @[librariesPath, java26Path]) {
+            NSArray<NSString *> *entries = [[fm contentsOfDirectoryAtPath:directory error:nil]
+                                            sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString *entry in entries) {
+                if ([entry hasSuffix:@".jar"] && ![entry isEqualToString:@"lwjgl.jar"]) {
+                    [jars addObject:[directory stringByAppendingPathComponent:entry]];
+                }
+            }
+        }
+        classpath = [jars componentsJoinedByString:@":"];
+    }
     if (launchJar) {
         classpath = [classpath stringByAppendingFormat:@":%@", launchTarget];
     }

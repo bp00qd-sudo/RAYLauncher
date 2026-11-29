@@ -73,7 +73,9 @@ public class PojavLauncher {
             }
         }
 
-        System.setProperty("org.lwjgl.vulkan.libname", "libMoltenVK.dylib");
+        if (System.getProperty("org.lwjgl.vulkan.libname") == null) {
+            System.setProperty("org.lwjgl.vulkan.libname", "libMoltenVK.dylib");
+        }
 
         MinecraftAccount account = MinecraftAccount.load(args[0]);
         JMinecraftVersionList.Version version = Tools.getVersionInfo(args[1]);

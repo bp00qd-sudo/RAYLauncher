@@ -115,7 +115,13 @@ static GameSurfaceView* pojavWindow;
 
     [self performSelector:@selector(initCategory_Navigation)];
     
-    self.surfaceView = [[GameSurfaceView alloc] initWithFrame:self.view.frame];
+    BOOL minecraft26 = usesMinecraft26Runtime(self.metadata);
+    self.surfaceView = minecraft26 ? [[GameSurfaceView alloc] initWithFrame:self.view.frame useMetal:YES]
+                                   : [[GameSurfaceView alloc] initWithFrame:self.view.frame];
+    if (minecraft26) {
+        // SDL publishes this UIKit Metal view tag as a window property.
+        self.surfaceView.tag = 0x524159;
+    }
     self.surfaceView.layer.contentsScale = screenScale * resolutionScale;
     self.surfaceView.layer.magnificationFilter = self.surfaceView.layer.minificationFilter = kCAFilterNearest;
     self.surfaceView.multipleTouchEnabled = YES;
@@ -462,7 +468,7 @@ static GameSurfaceView* pojavWindow;
 
         [button addTarget:self action:@selector(executebtn_down:) forControlEvents:UIControlEventTouchDown];
         [button addTarget:self action:@selector(executebtn_up_inside:) forControlEvents:UIControlEventTouchUpInside];
-        [button addTarget:self action:@selector(executebtn_up_outside:) forControlEvents:UIControlEventTouchUpOutside];
+        [button addTarget:self action:@selector(executebtn_up_outside:) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 
         if (isSwipeable) {
             UIPanGestureRecognizer *panRecognizerButton = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(executebtn_swipe:)];

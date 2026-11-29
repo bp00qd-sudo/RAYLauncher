@@ -104,9 +104,8 @@ static PLLogOutputView* current;
 }
 
 - (void)actionShareLatestlog {
-    NSString *latestlogPath = [NSString stringWithFormat:@"file://%s/latestlog.txt", getenv("AME_HOME")];
-    UIActivityViewController *activityVC = [[UIActivityViewController alloc] initWithActivityItems:@[@"latestlog.txt",
-        [NSURL URLWithString:latestlogPath]] applicationActivities:nil];
+    NSURL *log = RAYLauncherLogURL() ?: [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/latestlog.txt", getenv("AME_HOME")]];
+    UIActivityViewController *activityVC = [[UIActivityViewController alloc] initWithActivityItems:@[log] applicationActivities:nil];
     activityVC.popoverPresentationController.sourceView = self.navigationBar;
         activityVC.popoverPresentationController.sourceRect = self.navigationBar.bounds;
     [currentVC() presentViewController:activityVC animated:YES completion:nil];

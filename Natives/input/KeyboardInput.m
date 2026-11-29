@@ -91,6 +91,15 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
 + (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
     char modifiers = 0;
 
+    if (getenv("AME_MINECRAFT26")) {
+        CallbackBridge_nativeSendKey(0, (int)key.keyCode, isDown, 0);
+        if (isDown && key.characters.length < 11 &&
+            !(key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl))) {
+            RAYSDLSubmitText(key.characters);
+        }
+        return YES;
+    }
+
     // convert UIKey's modifiers to GLFW
     if (key.modifierFlags & UIKeyModifierAlphaShift) {
         modifiers |= GLFW_MOD_CAPS_LOCK;

@@ -6,7 +6,20 @@
 @interface GameSurfaceView()
 @end
 
+@interface GameMetalSurfaceView : GameSurfaceView
+@end
+
+@implementation GameMetalSurfaceView
++ (Class)layerClass {
+    return CAMetalLayer.class;
+}
+@end
+
 @implementation GameSurfaceView
+
+- (instancetype)initWithFrame:(CGRect)frame useMetal:(BOOL)useMetal {
+    return useMetal ? [[GameMetalSurfaceView alloc] initWithFrame:frame] : [self initWithFrame:frame];
+}
 
 - (id)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];

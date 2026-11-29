@@ -33,6 +33,7 @@ extern bool isUseStackQueueCall;
 }
 
 - (void)sendText:(NSString *)text {
+    if (RAYSDLSubmitText(text)) return;
     for (int i = 0; i < text.length; i++) {
         // Directly convert unichar to jchar since both are in UTF-16 encoding.
         unichar theChar = [text characterAtIndex:i];

@@ -1,0 +1,708 @@
+--- a/src/SDL.c
++++ b/src/SDL.c
+@@ -19,6 +19,12 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ #include "SDL_internal.h"
++
++// RAYLauncher lets UIKit own the main thread while the JVM owns rendering.
++#ifdef SDL_PLATFORM_IOS
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#endif
+ #include "SDL3/SDL_revision.h"
+ 
+ #if defined(SDL_PLATFORM_WINDOWS)
+@@ -262,6 +268,13 @@
+ 
+ void SDL_SetMainReady(void)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        dispatch_sync(dispatch_get_main_queue(), ^{ SDL_SetMainReady(); });
++        return;
++    }
++#endif
++
+     SDL_MainIsReady = true;
+ 
+     if (SDL_MainThreadID == 0) {
+@@ -328,6 +341,23 @@
+ 
+ bool SDL_InitSubSystem(SDL_InitFlags flags)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_InitSubSystem(flags);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     Uint32 flags_initialized = 0;
+ 
+     if (!SDL_MainIsReady) {
+@@ -588,6 +618,13 @@
+ 
+ void SDL_QuitSubSystem(SDL_InitFlags flags)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        dispatch_sync(dispatch_get_main_queue(), ^{ SDL_QuitSubSystem(flags); });
++        return;
++    }
++#endif
++
+     // Shut down requested initialized subsystems
+ 
+ #ifndef SDL_CAMERA_DISABLED
+@@ -704,6 +741,13 @@
+ 
+ void SDL_Quit(void)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        dispatch_sync(dispatch_get_main_queue(), ^{ SDL_Quit(); });
++        return;
++    }
++#endif
++
+     SDL_bInMainQuit = true;
+ 
+     // Quit all subsystems
+--- a/src/events/SDL_events.c
++++ b/src/events/SDL_events.c
+@@ -19,6 +19,12 @@
+   3. This notice may not be removed or altered from any source distribution.
+ */
+ #include "SDL_internal.h"
++
++// RAYLauncher lets UIKit own the main thread while the JVM owns rendering.
++#ifdef SDL_PLATFORM_IOS
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#endif
+ 
+ // General event handling code for SDL
+ 
+@@ -1496,6 +1502,13 @@
+ // Run the system dependent event loops
+ static void SDL_PumpEventsInternal(bool push_sentinel)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        dispatch_sync(dispatch_get_main_queue(), ^{ SDL_PumpEventsInternal(push_sentinel); });
++        return;
++    }
++#endif
++
+     // This should only be called on the main thread, check in debug builds
+     SDL_assert(SDL_IsMainThread());
+ 
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -20,6 +20,12 @@
+ */
+ 
+ #include "SDL_internal.h"
++
++// RAYLauncher lets UIKit own the main thread while the JVM owns rendering.
++#ifdef SDL_PLATFORM_IOS
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#endif
+ 
+ // The high-level video driver subsystem
+ 
+@@ -2389,6 +2395,23 @@
+ 
+ SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block SDL_Window * result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_CreateWindowWithProperties(props);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     SDL_Window *window;
+     const char *title = SDL_GetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, NULL);
+     int x = (int)SDL_GetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_UNDEFINED);
+@@ -2931,6 +2954,23 @@
+ 
+ bool SDL_SetWindowTitle(SDL_Window *window, const char *title)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_SetWindowTitle(window, title);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window, false);
+     CHECK_WINDOW_NOT_POPUP(window, false);
+ 
+@@ -2986,6 +3026,23 @@
+ 
+ bool SDL_SetWindowPosition(SDL_Window *window, int x, int y)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_SetWindowPosition(window, x, y);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     SDL_DisplayID original_displayID;
+ 
+     CHECK_WINDOW_MAGIC(window, false);
+@@ -3171,6 +3228,23 @@
+ 
+ bool SDL_SetWindowSize(SDL_Window *window, int w, int h)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_SetWindowSize(window, w, h);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+     CHECK_PARAM(w <= 0) {
+@@ -3290,6 +3364,23 @@
+ 
+ bool SDL_GetWindowSizeInPixels(SDL_Window *window, int *w, int *h)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_GetWindowSizeInPixels(window, w, h);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     int filter;
+ 
+     CHECK_WINDOW_MAGIC(window, false);
+@@ -3404,6 +3495,23 @@
+ 
+ bool SDL_ShowWindow(SDL_Window *window)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_ShowWindow(window);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     SDL_Window *child;
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+@@ -3438,6 +3546,23 @@
+ 
+ bool SDL_HideWindow(SDL_Window *window)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_HideWindow(window);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     SDL_Window *child;
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+@@ -3547,6 +3672,23 @@
+ 
+ bool SDL_SetWindowFullscreen(SDL_Window *window, bool fullscreen)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_SetWindowFullscreen(window, fullscreen);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     bool result;
+ 
+     CHECK_WINDOW_MAGIC(window, false);
+@@ -4121,6 +4263,23 @@
+ 
+ bool SDL_SetWindowRelativeMouseMode(SDL_Window *window, bool enabled)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_SetWindowRelativeMouseMode(window, enabled);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+     /* If the app toggles relative mode directly, it probably shouldn't
+@@ -4505,6 +4664,13 @@
+ 
+ void SDL_DestroyWindow(SDL_Window *window)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        dispatch_sync(dispatch_get_main_queue(), ^{ SDL_DestroyWindow(window); });
++        return;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window,);
+ 
+     window->is_destroying = true;
+@@ -5797,6 +5963,23 @@
+ 
+ bool SDL_StartTextInputWithProperties(SDL_Window *window, SDL_PropertiesID props)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_StartTextInputWithProperties(window, props);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+     if (window->text_input_props) {
+@@ -5846,6 +6029,23 @@
+ 
+ bool SDL_StopTextInput(SDL_Window *window)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = SDL_StopTextInput(window);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     CHECK_WINDOW_MAGIC(window, false);
+ 
+     if (window->text_input_active) {
+--- a/src/video/uikit/SDL_uikitevents.m
++++ b/src/video/uikit/SDL_uikitevents.m
+@@ -149,7 +149,7 @@
+ 
+ void UIKit_PumpEvents(SDL_VideoDevice *_this)
+ {
+-    if (!UIKit_EventPumpEnabled) {
++    if (!UIKit_EventPumpEnabled || SDL_getenv("AME_MINECRAFT26")) {
+         return;
+     }
+ 
+--- a/src/video/uikit/SDL_uikitvideo.m
++++ b/src/video/uikit/SDL_uikitvideo.m
+@@ -158,8 +158,10 @@
+         return false;
+     }
+ 
+-    SDL_InitGCKeyboard();
+-    SDL_InitGCMouse();
++    if (!SDL_getenv("AME_MINECRAFT26")) {
++        SDL_InitGCKeyboard();
++        SDL_InitGCMouse();
++    }
+ 
+     UIKit_InitClipboard(_this);
+ 
+--- a/src/video/uikit/SDL_uikitwindow.m
++++ b/src/video/uikit/SDL_uikitwindow.m
+@@ -25,6 +25,9 @@
+ #include "../SDL_sysvideo.h"
+ #include "../SDL_pixels_c.h"
+ #include "../../events/SDL_events_c.h"
++#include "../../events/SDL_keyboard_c.h"
++#include "../../events/SDL_mouse_c.h"
++#include "../../events/SDL_windowevents_c.h"
+ 
+ #include "SDL_uikitvideo.h"
+ #include "SDL_uikitevents.h"
+@@ -35,6 +38,88 @@
+ #include "SDL_uikitopenglview.h"
+ 
+ #include <Foundation/Foundation.h>
++#include <QuartzCore/CAMetalLayer.h>
++
++// The launcher supplies its existing game view and retains it for the game's lifetime.
++static __weak UIView *RAYHostView;
++static SDL_Window *RAYWindow;
++static void (*RAYGrabChanged)(bool);
++static const char RAYHostViewProperty[] = "RAYLauncher.uikit.host-view";
++
++static bool SDLCALL RAYSetRelativeMode(bool enabled)
++{
++    if (RAYGrabChanged) {
++        RAYGrabChanged(enabled);
++    }
++    return true;
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_AttachView(void *view, void (*grab_changed)(bool))
++{
++    RAYHostView = (__bridge UIView *)view;
++    RAYGrabChanged = grab_changed;
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_Resize(void)
++{
++    if (RAYWindow) {
++        CGSize size = RAYHostView.bounds.size;
++        CAMetalLayer *layer = (CAMetalLayer *)RAYHostView.layer;
++        int width, height;
++        SDL_GetWindowSizeInPixels(RAYWindow, &width, &height);
++        layer.drawableSize = CGSizeMake(width, height);
++        SDL_SendWindowEvent(RAYWindow, SDL_EVENT_WINDOW_RESIZED, (int)size.width, (int)size.height);
++        SDL_CheckWindowPixelSizeChanged(RAYWindow);
++    }
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_Focus(bool active)
++{
++    if (!RAYWindow) {
++        return;
++    }
++    if (!active) {
++        SDL_ResetKeyboard();
++        SDL_ResetMouse();
++    }
++    SDL_SetKeyboardFocus(active ? RAYWindow : NULL);
++    SDL_SetMouseFocus(active ? RAYWindow : NULL);
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_Key(int scancode, bool down)
++{
++    if (RAYWindow && scancode != SDL_SCANCODE_UNKNOWN) {
++        SDL_SendKeyboardKey(0, 0, 0, (SDL_Scancode)scancode, down);
++    }
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_Text(const char *text)
++{
++    if (RAYWindow) {
++        SDL_SendKeyboardText(text);
++    }
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_MouseMotion(bool relative, float x, float y)
++{
++    if (RAYWindow) {
++        SDL_SendMouseMotion(0, RAYWindow, SDL_DEFAULT_MOUSE_ID, relative, x, y);
++    }
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_MouseButton(int button, bool down)
++{
++    if (RAYWindow) {
++        SDL_SendMouseButton(0, RAYWindow, SDL_DEFAULT_MOUSE_ID, (Uint8)button, down);
++    }
++}
++
++SDL_DECLSPEC void SDLCALL RAYSDL_MouseWheel(float x, float y)
++{
++    if (RAYWindow) {
++        SDL_SendMouseWheel(0, RAYWindow, SDL_DEFAULT_MOUSE_ID, x, y, SDL_MOUSEWHEEL_NORMAL);
++    }
++}
+ 
+ @implementation SDL_UIKitWindowData
+ 
+@@ -128,6 +213,25 @@
+ 
+ bool UIKit_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props)
+ {
++    UIView *host = RAYHostView;
++    if (host) {
++        if (RAYWindow || !host.window || ![host.layer isKindOfClass:CAMetalLayer.class]) {
++            return SDL_SetError("RAYLauncher requires one mounted CAMetalLayer-backed game view");
++        }
++        SDL_UIKitWindowData *data = [[SDL_UIKitWindowData alloc] init];
++        data.uiwindow = host.window;
++        window->internal = (SDL_WindowData *)CFBridgingRetain(data);
++        window->w = (int)host.bounds.size.width;
++        window->h = (int)host.bounds.size.height;
++        SDL_PropertiesID props = SDL_GetWindowProperties(window);
++        SDL_SetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, (__bridge void *)host.window);
++        SDL_SetPointerProperty(props, RAYHostViewProperty, (__bridge void *)host);
++        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_UIKIT_METAL_VIEW_TAG_NUMBER, host.tag);
++        RAYWindow = window;
++        SDL_GetMouse()->SetRelativeMouseMode = RAYSetRelativeMode;
++        return true;
++    }
++
+     @autoreleasepool {
+         SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
+         SDL_UIKitDisplayData *data = (__bridge SDL_UIKitDisplayData *)display->internal;
+@@ -236,7 +340,9 @@
+ {
+     @autoreleasepool {
+         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
+-        [data.uiwindow makeKeyAndVisible];
++        if (window != RAYWindow) {
++            [data.uiwindow makeKeyAndVisible];
++        }
+ 
+         // Make this window the current mouse focus for touch input
+         SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
+@@ -253,6 +359,10 @@
+ 
+ void UIKit_HideWindow(SDL_VideoDevice *_this, SDL_Window *window)
+ {
++    if (window == RAYWindow) {
++        RAYSDL_Focus(false);
++        return;
++    }
+     @autoreleasepool {
+         SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
+         data.uiwindow.hidden = YES;
+@@ -272,6 +382,9 @@
+ 
+ static void UIKit_UpdateWindowBorder(SDL_VideoDevice *_this, SDL_Window *window)
+ {
++    if (window == RAYWindow) {
++        return;
++    }
+     SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
+     SDL_uikitviewcontroller *viewcontroller = data.viewcontroller;
+ 
+@@ -335,6 +448,14 @@
+ 
+ void UIKit_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
+ {
++    if (window == RAYWindow) {
++        RAYSDL_Focus(false);
++        RAYWindow = NULL;
++        SDL_GetMouse()->SetRelativeMouseMode = NULL;
++        CFRelease(window->internal);
++        window->internal = NULL;
++        return;
++    }
+     @autoreleasepool {
+         if (window->internal != NULL) {
+             SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
+@@ -365,6 +486,13 @@
+ 
+ void UIKit_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h)
+ {
++    if (window == RAYWindow) {
++        CGFloat scale = RAYHostView.layer.contentsScale;
++        CGSize size = RAYHostView.bounds.size;
++        *w = (int)lround(size.width * scale) & ~1;
++        *h = (int)lround(size.height * scale) & ~1;
++        return;
++    }
+     @autoreleasepool {
+         SDL_UIKitWindowData *windata = (__bridge SDL_UIKitWindowData *)window->internal;
+         UIView *view = windata.viewcontroller.view;
+--- a/src/video/uikit/SDL_uikitvulkan.m
++++ b/src/video/uikit/SDL_uikitvulkan.m
+@@ -26,6 +26,12 @@
+ 
+ #include "SDL_internal.h"
+ 
++// RAYLauncher lets UIKit own the main thread while the JVM owns rendering.
++#ifdef SDL_PLATFORM_IOS
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#endif
++
+ #if defined(SDL_VIDEO_VULKAN) && defined(SDL_VIDEO_DRIVER_UIKIT)
+ 
+ #include "SDL_uikitvideo.h"
+@@ -184,6 +190,23 @@
+                                const struct VkAllocationCallbacks *allocator,
+                                VkSurfaceKHR *surface)
+ {
++#ifdef SDL_PLATFORM_IOS
++    if (SDL_getenv("AME_MINECRAFT26") && !pthread_main_np()) {
++        __block bool result;
++        __block struct { char message[1024]; } error;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = UIKit_Vulkan_CreateSurface(_this, window, instance, allocator, surface);
++            if (!result) {
++                SDL_strlcpy(error.message, SDL_GetError(), sizeof(error.message));
++            }
++        });
++        if (!result) {
++            SDL_SetError("%s", error.message);
++        }
++        return result;
++    }
++#endif
++
+     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr =
+         (PFN_vkGetInstanceProcAddr)_this->vulkan_config.vkGetInstanceProcAddr;
+     PFN_vkCreateMetalSurfaceEXT vkCreateMetalSurfaceEXT =
+@@ -206,6 +229,27 @@
+                             " extensions are not enabled in the Vulkan instance.");
+     }
+ 
++    UIView *host = (__bridge UIView *)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
++                                                            "RAYLauncher.uikit.host-view", NULL);
++    if (host) {
++        if (!vkCreateMetalSurfaceEXT) {
++            return SDL_SetError("RAYLauncher requires VK_EXT_metal_surface");
++        }
++        CAMetalLayer *layer = (CAMetalLayer *)host.layer;
++        int width, height;
++        SDL_GetWindowSizeInPixels(window, &width, &height);
++        layer.drawableSize = CGSizeMake(width, height);
++        const VkMetalSurfaceCreateInfoEXT info = {
++            .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
++            .pLayer = (__bridge const CAMetalLayer *)layer,
++        };
++        result = vkCreateMetalSurfaceEXT(instance, &info, allocator, surface);
++        if (result != VK_SUCCESS) {
++            return SDL_SetError("vkCreateMetalSurfaceEXT failed: %s", SDL_Vulkan_GetResultString(result));
++        }
++        return true;
++    }
++
+     metalview = UIKit_Metal_CreateView(_this, window);
+     if (metalview == NULL) {
+         return false;
+--- a/src/video/uikit/SDL_uikitviewcontroller.m
++++ b/src/video/uikit/SDL_uikitviewcontroller.m
+@@ -702,6 +702,10 @@
+ 
+ bool UIKit_StartTextInput(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID props)
+ {
++    if (SDL_GetPointerProperty(SDL_GetWindowProperties(window), "RAYLauncher.uikit.host-view", NULL)) {
++        return true; // The host already handles text input through its own UIKit text field.
++    }
++
+     @autoreleasepool {
+         SDL_uikitviewcontroller *vc = GetWindowViewController(window);
+         return [vc startTextInput];
+@@ -710,6 +714,10 @@
+ 
+ bool UIKit_StopTextInput(SDL_VideoDevice *_this, SDL_Window *window)
+ {
++    if (SDL_GetPointerProperty(SDL_GetWindowProperties(window), "RAYLauncher.uikit.host-view", NULL)) {
++        return true; // The host already handles text input through its own UIKit text field.
++    }
++
+     @autoreleasepool {
+         SDL_uikitviewcontroller *vc = GetWindowViewController(window);
+         return [vc stopTextInput];

@@ -129,6 +129,12 @@ void init_logDeviceAndVer(char *argument) {
     //printEntitlementAvailability(@"dynamic-codesigning");
 }
 
+static NSURL *launcherLogURL;
+
+NSURL *RAYLauncherLogURL(void) {
+    return launcherLogURL;
+}
+
 void init_redirectStdio() {
     if (getenv("LOG_TO_CONSOLE") != NULL) {
         NSLog(@"[Pre-init] LOG_TO_CONSOLE is set, not logging to latestlog.txt");
@@ -150,6 +156,25 @@ void init_redirectStdio() {
         NSLog(@"[Pre-init] Error: failed to open %@", currName);
         assert(0 && "Failed to open latestlog.txt. Check oslog for more details.");
     }
+
+    NSURL *documents = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *logs = [documents URLByAppendingPathComponent:@"Logs" isDirectory:YES];
+    NSError *logError = nil;
+    NSFileHandle *runLog = nil;
+    if (logs && [fm createDirectoryAtURL:logs withIntermediateDirectories:YES attributes:nil error:&logError]) {
+        NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+        formatter.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        formatter.dateFormat = @"yyyyMMdd-HHmmss'Z'";
+        NSString *name = [NSString stringWithFormat:@"RAYLauncher-%@-%@.log",
+                          [formatter stringFromDate:NSDate.date], NSUUID.UUID.UUIDString];
+        NSURL *url = [logs URLByAppendingPathComponent:name];
+        if ([fm createFileAtPath:url.path contents:nil attributes:nil]) {
+            runLog = [NSFileHandle fileHandleForWritingToURL:url error:&logError];
+            if (runLog) launcherLogURL = url;
+        }
+    }
+    if (!runLog) NSLog(@"[Pre-init] Could not open per-run .log: %@", logError);
 
     setvbuf(stdout, 0, _IOLBF, 0); // make stdout line-buffered
     setvbuf(stderr, 0, _IONBF, 0); // make stderr unbuffered
@@ -183,10 +208,13 @@ void init_redirectStdio() {
             if (canAppendToLog) {
                 [PLLogOutputView appendToLog:@(buf)];
             }
-            [file writeData:[NSData dataWithBytes:buf length:rsize]];
+            NSData *data = [NSData dataWithBytes:buf length:rsize];
+            [file writeData:data];
+            if (runLog) [runLog writeData:data error:nil];
             [file synchronizeFile];
         }
         [file closeFile];
+        [runLog closeFile];
     });
 
     // We can start catching exception right now

@@ -111,10 +111,12 @@
             return;
         }
         if (self.metadata[@"inheritsFrom"]) {
+            NSString *baseVersion = self.metadata[@"inheritsFrom"];
             NSMutableDictionary *inheritsFromDict = parseJSONFromFile([NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("GAME_DIR"), self.metadata[@"inheritsFrom"]]);
             if (inheritsFromDict) {
                 [MinecraftResourceUtils processVersion:self.metadata inheritsFrom:inheritsFromDict];
                 self.metadata = inheritsFromDict;
+                self.metadata[@"amethystBaseVersion"] = baseVersion;
             }
         }
         [MinecraftResourceUtils tweakVersionJson:self.metadata];

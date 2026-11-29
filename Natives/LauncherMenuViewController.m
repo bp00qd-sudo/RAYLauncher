@@ -83,19 +83,18 @@
      (id)[LauncherMenuCustomItem
           title:localize(@"login.menu.sendlogs", nil)
           imageName:@"square.and.arrow.up" action:^{
-        NSString *latestlogPath = [NSString stringWithFormat:@"file://%s/latestlog.old.txt", getenv("AME_HOME")];
-        NSLog(@"Path is %@", latestlogPath);
+        NSURL *log = RAYLauncherLogURL() ?: [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/latestlog.old.txt", getenv("AME_HOME")]];
         UIActivityViewController *activityVC;
         if (realUIIdiom != UIUserInterfaceIdiomTV) {
             activityVC = [[UIActivityViewController alloc]
-                          initWithActivityItems:@[[NSURL URLWithString:latestlogPath]]
+                          initWithActivityItems:@[log]
                           applicationActivities:nil];
         } else {
             dlopen("/System/Library/PrivateFrameworks/SharingUI.framework/SharingUI", RTLD_GLOBAL);
             activityVC =
             [[NSClassFromString(@"SFAirDropSharingViewControllerTV") alloc]
              performSelector:@selector(initWithSharingItems:)
-             withObject:@[[NSURL URLWithString:latestlogPath]]];
+             withObject:@[log]];
         }
         activityVC.popoverPresentationController.sourceView = titleView;
         activityVC.popoverPresentationController.sourceRect = titleView.bounds;
