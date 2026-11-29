@@ -25,3 +25,9 @@ gradle -p metal4/fabric check build
 Minecraft 26.3 需要 iOS arm64 的 LWJGL 3.4.3 原生绑定及 SDL 3.4.14／UIKit 接入。官方启动器基线仍使用 GLFW。Prisma 的 SDL3 集成是参考，其打包版本为 LWJGL 3.4.1。3.4.3 的 `MemoryUtil` 初始化依赖旧 iOS dylib 缺少的 JNI 导出，`Upcalls` 也需要重新移植。因此待完整运行时可用后，再用固定的 Fabric、Sodium 和 Vitrail 版本进世界，采集 Fabric 诊断日志中的实际图形后端、Java、LWJGL 和模组版本。
 
 游戏内 Vulkan 帧发布、独占 Metal 呈现、Native MRT 与 Iris `final` 交接待实现。安全启动状态机的单元测试覆盖尝试残留、隔离规则和真实帧计数，实际游戏呈现与前后台事件仍待接入。
+
+## MSL 4.1 真机对照
+
+用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)
+
+验收日志应包含 MSL 4.0 和 4.1 的库、计算管线与 64 个整数的 GPU 读回均为 `PASS`，两种版本的输出一致，太阳阴影的 MSL 4.1 库和管线均为 `PASS`，且最终状态为 `status=0 interrupted=no`。太阳阴影的画面和性能由后续游戏场景验证。
