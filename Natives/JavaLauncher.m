@@ -285,10 +285,15 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     }
 
     // Setup options.txt
-    [MinecraftOptionUtils setupOptionsAtGameDir:gameDir];
-    if (minecraft26) {
-        [MinecraftOptionUtils.sharedInstance setKey:@"preferredGraphicsBackend" value:@"\"vulkan\""];
-        [MinecraftOptionUtils.sharedInstance save];
+    NSError *optionsError = nil;
+    if (![MinecraftOptionUtils setupOptionsAtGameDir:gameDir preferVulkan:minecraft26 error:&optionsError]) {
+        NSString *message = [NSString stringWithFormat:@"Could not prepare options.txt in %@: %@", gameDir, optionsError.localizedDescription];
+        NSLog(@"[JavaLauncher] %@", message);
+        if (minecraft26) {
+            UIKit_returnToSplitView();
+            showDialog(localize(@"Error", nil), message);
+            return 1;
+        }
     }
     
     int margc = -1;

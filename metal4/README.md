@@ -30,7 +30,7 @@ gradle -p metal4/fabric check build
 
 记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。启动器日志应记录 Java `25.0.4-internal-adhoc.ci.openjdk-25`、JIT 状态和 SDL3 与 LWJGL 共用的 Vulkan 加载器。每次退出并重新打开应用后再切换测试配置。
 
-1. **原版 26.3。** 创建干净实例。关闭游戏后在实例的 `options.txt` 设置 `preferredGraphicsBackend:"vulkan"`。重启、进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
+1. **原版 26.3。** 创建干净实例。启动器会在启动时把 `preferredGraphicsBackend:"vulkan"` 写入实例的 `options.txt`。进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
 2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。
 3. **Sodium。** 加入 Fabric API `0.166.2+26.3` 和 Sodium `0.9.2+mc26.3`。在地形可见的世界移动并等待加载，日志应有 `Sodium world state (initialized=true, visibleChunks=…)`，其中可见区块数大于零。
 4. **Vitrail 旁路。** 在同一模组组上加入 Vitrail `0.13.0-beta` 的 26.3 构建。以 Vitrail 界面关闭光影，确认 `vitrail/pack.txt` 的 `enabled=false`。如果此前选过光影包，记录文件中的选包行，关闭并重开后选包应保留。打开游戏的顺序无关透明选项后进世界，日志应有 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。
@@ -45,3 +45,5 @@ gradle -p metal4/fabric check build
 用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)
 
 验收日志应包含 MSL 4.0 和 4.1 的库、计算管线与 64 个整数的 GPU 读回均为 `PASS`，两种版本的输出一致，太阳阴影的 MSL 4.1 库和管线均为 `PASS`，且最终状态为 `status=0 interrupted=no`。太阳阴影的画面和性能由后续游戏场景验证。
+
+2026-11-29，iPhone 16（A18，iOS 27.3 build `24C5049f`）上的 `55d8dafe` 探针通过以上检查。MSL 4.0 和 4.1 的 64 个读回值全部一致，太阳阴影库和管线均创建成功。

@@ -2,26 +2,38 @@
 #import "environ.h"
 
 @interface MinecraftOptionUtils ()
+@property(nonatomic) NSString *optionsPath;
 @property(nonatomic) NSMutableArray<NSString *> *lineList;
+- (BOOL)loadWithError:(NSError **)error;
+- (void)applyMCGuiScale;
+- (BOOL)saveWithError:(NSError **)error;
 @end
 
 @implementation MinecraftOptionUtils
 
-+ (void)setupOptionsAtGameDir:(NSString *)gameDir {
++ (BOOL)setupOptionsAtGameDir:(NSString *)gameDir
+                preferVulkan:(BOOL)preferVulkan
+                        error:(NSError **)error {
     NSAssert(windowWidth > 0 && windowHeight > 0, @"called before setting windowWidth/windowHeight?");
     MinecraftOptionUtils *options = [MinecraftOptionUtils sharedInstance];
     options.optionsPath = [gameDir stringByAppendingPathComponent:@"options.txt"];
-    // initial gui scale, also implicitly calls load
-    [options updateMCGuiScale];
+    if (![NSFileManager.defaultManager createDirectoryAtPath:gameDir withIntermediateDirectories:YES attributes:nil error:error] ||
+        ![options loadWithError:error]) {
+        return NO;
+    }
+    [options applyMCGuiScale];
     [options setKey:@"fullscreen" value:@"false"];
-    [options setKey:@"overrideWidth" value:@(windowWidth)];
-    [options setKey:@"overrideHeight" value:@(windowHeight)];
+    [options setKey:@"overrideWidth" value:@(windowWidth).stringValue];
+    [options setKey:@"overrideHeight" value:@(windowHeight).stringValue];
+    if (preferVulkan) {
+        [options setKey:@"preferredGraphicsBackend" value:@"\"vulkan\""];
+    }
     // Default settings for performance
     [options setDefaultForKey:@"mipmapLevels" value:@"0"];
     [options setDefaultForKey:@"particles" value:@"1"];
     [options setDefaultForKey:@"renderDistance" value:@"2"];
     [options setDefaultForKey:@"simulationDistance" value:@"5"];
-    [options save];
+    return [options saveWithError:error];
 }
 
 + (instancetype)sharedInstance {
@@ -35,26 +47,29 @@
     return sharedInstance;
 }
 
-- (void)load {
+- (BOOL)loadWithError:(NSError **)error {
     NSAssert(self.optionsPath.length, @"optionsPath is not set");
     self.lineList = [NSMutableArray array];
 
-    NSError *error = nil;
+    NSError *readError = nil;
     NSString *contents = [NSString stringWithContentsOfFile:self.optionsPath
                                                    encoding:NSUTF8StringEncoding
-                                                      error:&error];
-
-    if (error != nil) {
-        NSLog(@"Could not load options.txt: %@", error);
-        return;
+                                                      error:&readError];
+    if (!contents) {
+        if ([readError.domain isEqualToString:NSCocoaErrorDomain] &&
+            (readError.code == NSFileReadNoSuchFileError || readError.code == NSFileNoSuchFileError)) {
+            return YES;
+        }
+        if (error) *error = readError;
+        return NO;
     }
 
-    self.lineList = [contents componentsSeparatedByCharactersInSet:
-                                  [NSCharacterSet newlineCharacterSet]];
+    self.lineList = [[contents componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
+    return YES;
 }
 
 - (void)ensureLoaded {
-    NSAssert(self.lineList != nil, @"Unitialized MinecraftOptionUtils");
+    NSAssert(self.lineList != nil, @"Uninitialized MinecraftOptionUtils");
 }
 
 - (void)setKey:(NSString *)key value:(NSString *)value {
@@ -113,7 +128,15 @@
 }
 
 - (void)updateMCGuiScale {
-    [self load];
+    NSError *error = nil;
+    if (![self loadWithError:&error]) {
+        NSLog(@"Could not load options.txt: %@", error);
+    }
+    [self applyMCGuiScale];
+    self.lineList = nil;
+}
+
+- (void)applyMCGuiScale {
     guiScale = [self getValueForKey:@"guiScale"].intValue;
     //guiScale = (str == null ? 0 :Integer.parseInt(str));
 
@@ -123,27 +146,15 @@
     }
 }
 
-- (void)save {
+- (BOOL)saveWithError:(NSError **)error {
     [self ensureLoaded];
-
-    if (self.optionsPath.length == 0) {
-        NSLog(@"Could not save options.txt: optionsPath is not set");
-        return;
-    }
-
     NSString *result = [self.lineList componentsJoinedByString:@"\n"];
-
-    NSError *error = nil;
     BOOL success = [result writeToFile:self.optionsPath
                             atomically:YES
                               encoding:NSUTF8StringEncoding
-                                 error:&error];
-
-    if (!success) {
-        NSLog(@"Could not save options.txt: %@", error);
-    }
-
+                                 error:error];
     self.lineList = nil;
+    return success;
 }
 
 @end

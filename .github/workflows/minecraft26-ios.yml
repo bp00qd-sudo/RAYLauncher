@@ -36,6 +36,12 @@ jobs:
           submodules: recursive
       - name: Select Xcode 26.2
         run: bash scripts/select_xcode_26_2.sh
+      - name: Test launcher options on fresh and existing instances
+        run: |
+          test_dir="$(mktemp -d)"
+          xcrun --sdk macosx clang -fobjc-arc -fcommon -framework Foundation -I Natives \
+            Natives/MinecraftOptionUtils.m scripts/test_minecraft_options.m -o "$test_dir/options-test"
+          "$test_dir/options-test" "$test_dir/game-data"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
