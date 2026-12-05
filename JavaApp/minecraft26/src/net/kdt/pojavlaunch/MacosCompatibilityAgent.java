@@ -19,6 +19,8 @@ import java.net.URISyntaxException;
 import java.nio.file.Path;
 import java.security.ProtectionDomain;
 
+import static java.lang.constant.ConstantDescs.CD_String;
+import static java.lang.constant.ConstantDescs.CD_Throwable;
 import static java.lang.constant.ConstantDescs.CD_boolean;
 import static java.lang.constant.ConstantDescs.CD_void;
 
@@ -29,7 +31,8 @@ public final class MacosCompatibilityAgent implements ClassFileTransformer {
     private static final String LWJGL_OPENGL = "org/lwjgl/opengl/GL";
     private static final ClassDesc INTEGRATED_SERVER_DESC = ClassDesc.ofInternalName(INTEGRATED_SERVER);
     private static final ClassDesc SCENE_GATE = ClassDesc.of("net.kdt.pojavlaunch.SceneGate");
-    private static final ClassDesc AGENT = ClassDesc.of("net.kdt.pojavlaunch.MacosCompatibilityAgent");
+    private static final ClassDesc SYSTEM = ClassDesc.of("java.lang.System");
+    private static final ClassDesc PRINT_STREAM = ClassDesc.of("java.io.PrintStream");
     private static final MethodTypeDesc NO_ARGS_VOID = MethodTypeDesc.of(CD_void);
     private static final MethodTypeDesc NO_ARGS_BOOLEAN = MethodTypeDesc.of(CD_boolean);
     private static final MethodTypeDesc SERVER_PAUSE = MethodTypeDesc.of(CD_boolean, CD_boolean, CD_boolean);
@@ -70,13 +73,24 @@ public final class MacosCompatibilityAgent implements ClassFileTransformer {
         }
         if (LWJGL_OPENGL.equals(className)) {
             return patch(loader, classBytes, ClassTransform.transformingMethodBodies(
-                    method -> matches(method, "<clinit>", "()V"), prependCall(AGENT, "traceOpenGLInitialization")));
+                    method -> matches(method, "<clinit>", "()V"), new CodeTransform() {
+                        @Override
+                        public void atStart(CodeBuilder code) {
+                            // LWJGL can be defined by the parent of the loader that loaded this agent.
+                            code.new_(CD_Throwable).dup()
+                                    .ldc("[RAYLauncher] LWJGL OpenGL initialization caller")
+                                    .invokespecial(CD_Throwable, "<init>", MethodTypeDesc.of(CD_void, CD_String))
+                                    .getstatic(SYSTEM, "out", PRINT_STREAM)
+                                    .invokevirtual(CD_Throwable, "printStackTrace", MethodTypeDesc.of(CD_void, PRINT_STREAM));
+                        }
+
+                        @Override
+                        public void accept(CodeBuilder code, CodeElement element) {
+                            code.with(element);
+                        }
+                    }));
         }
         return null;
-    }
-
-    public static void traceOpenGLInitialization() {
-        new Throwable("[RAYLauncher] LWJGL OpenGL initialization caller").printStackTrace(System.out);
     }
 
     private static byte[] patch(ClassLoader loader, byte[] classBytes, ClassTransform transform) {

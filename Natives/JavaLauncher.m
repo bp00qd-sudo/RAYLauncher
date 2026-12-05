@@ -497,6 +497,8 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
                 }
             }
         }
+        // -javaagent alone adds the JAR to PojavClassLoader, whose parent also loads runtime libraries.
+        [jars addObject:agent26Path];
         classpath = [jars componentsJoinedByString:@":"];
     }
     if (launchJar) {

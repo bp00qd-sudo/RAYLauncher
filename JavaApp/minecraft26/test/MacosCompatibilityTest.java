@@ -15,6 +15,10 @@ import net.minecraft.util.Util;
 
 public class MacosCompatibilityTest {
     public static void main(String[] args) throws ReflectiveOperationException, IOException, URISyntaxException {
+        if (args.length == 1 && args[0].equals("opengl-only")) {
+            verifyOpenGLTrace(true);
+            return;
+        }
         Class<?> macosUtil = Class.forName("com.mojang.blaze3d.platform.MacosUtil");
         if (macosUtil.getField("IS_MACOS").getBoolean(null)) {
             throw new AssertionError("Minecraft's macOS menu hooks are active");
@@ -28,6 +32,9 @@ public class MacosCompatibilityTest {
         macosUtil.getMethod("setCtrlClickEmulatesRightClick", boolean.class).invoke(null, true);
 
         Class<?> sceneGate = Class.forName("net.kdt.pojavlaunch.SceneGate");
+        if (sceneGate.getClassLoader() != macosUtil.getClassLoader()) {
+            throw new AssertionError("SceneGate is not visible to the startup class loader");
+        }
         Path gateJar = Path.of(sceneGate.getProtectionDomain().getCodeSource().getLocation().toURI());
         String[] systemLibraries = System.getProperty("fabric.systemLibraries").split(Pattern.quote(File.pathSeparator));
         if (!Arrays.asList(systemLibraries).contains(gateJar.toString())) {
@@ -37,15 +44,22 @@ public class MacosCompatibilityTest {
         verifyHook("net/minecraft/client/Minecraft", "runTick", "awaitActive");
         verifyHook("net/minecraft/client/Minecraft", "renderFrame", "awaitActive");
         verifyHook("net/minecraft/client/server/IntegratedServer", "tickServer", "shouldPauseServer");
-        verifyOpenGLTrace();
+        verifyOpenGLTrace(false);
     }
 
-    private static void verifyOpenGLTrace() throws ReflectiveOperationException {
+    private static void verifyOpenGLTrace(boolean agentOnChildLoader) throws ReflectiveOperationException {
         PrintStream original = System.out;
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (PrintStream capture = new PrintStream(output)) {
             System.setOut(capture);
             Class<?> openGL = Class.forName("org.lwjgl.opengl.GL");
+            if (agentOnChildLoader) {
+                ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
+                Class<?> agent = systemLoader.loadClass("net.kdt.pojavlaunch.MacosCompatibilityAgent");
+                if (openGL.getClassLoader() != systemLoader.getParent() || agent.getClassLoader() != systemLoader) {
+                    throw new AssertionError("Expected LWJGL in Pojav's parent and the agent in the child");
+                }
+            }
             if (openGL.getField("INITIALIZED").getInt(null) != 42) {
                 throw new AssertionError("LWJGL's original OpenGL initializer did not run");
             }

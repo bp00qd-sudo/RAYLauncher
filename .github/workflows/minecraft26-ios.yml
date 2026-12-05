@@ -66,9 +66,14 @@ jobs:
           agent="$runtime/raylauncher-minecraft26-agent.jar"
           jar --create --file "$agent" --manifest JavaApp/minecraft26/manifest.mf -C "$runtime/agent-classes" .
           javac -cp "$agent" -d "$runtime/agent-test-classes" \
+            JavaApp/src/launcher/net/kdt/pojavlaunch/PojavClassLoader.java \
             JavaApp/minecraft26/test/net/minecraft/util/Util.java JavaApp/minecraft26/test/org/lwjgl/opengl/GL.java \
             JavaApp/minecraft26/test/MacosCompatibilityTest.java
-          java -Xverify:all -javaagent:"$agent" -cp "$agent:$runtime/agent-test-classes:$cache/26.3-client.jar" \
+          # OpenGL initialization also works when the agent lives only in Pojav's child loader.
+          java -Xverify:all -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
+            -javaagent:"$agent" -cp "$runtime/agent-test-classes" MacosCompatibilityTest opengl-only
+          java -Xverify:all -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
+            -javaagent:"$agent" -cp "$agent:$runtime/agent-test-classes:$cache/26.3-client.jar" \
             MacosCompatibilityTest
           bash metal4/runtime/build_ios.sh "$runtime/native" "$cache/MoltenVK-ios.tar" "$JAVA_HOME"
           python3 scripts/m0a_baseline.py --stage-runtime "$runtime" --cache "$cache"
