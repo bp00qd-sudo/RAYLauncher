@@ -128,7 +128,10 @@ public final class M1Surface implements GpuSurfaceBackend {
     public static void beforeGuiDraw(boolean hasDraws) {
         M1Surface surface = current;
         if (surface == null) return;
-        if (hasDraws) surface.drawVulkanFallback();
+        if (hasDraws && surface.deferredWorld != null) {
+            surface.drawVulkanFallback();
+            M0bTiming.recordLateGuiFallback();
+        }
         surface.guiChecked = true;
     }
 

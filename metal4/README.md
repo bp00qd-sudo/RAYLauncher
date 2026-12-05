@@ -113,7 +113,9 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 
 先用 `copy` 核对标题、菜单、手持物、原版 HUD、触控、旋转、存档与前后台。运行 `bilinear` 和 `spatial` 时，两轮都加 `-Dray.m0b.worldScale=50`，使用 Vitrail `0.13.0-beta+mc26.3`，关闭光影并开启改进透明显示。进入同一存档后按 F1 隐藏游戏 HUD。打开游戏 HUD、暂停菜单或出现额外 GUI 绘制时，继续显示完整的 Vulkan 合成帧。VSync 开关影响游戏侧的提交节奏，物理显示始终由 `CAMetalDisplayLink` 驱动。
 
-每轮需保留 `.log`。独占模式的后台记录应出现 `owner=metal markers completed=yes`，并确认 Metal 呈现队列与共享槽排空。场景关闭前，若 Vulkan 队列尾标记尚未准备好，主线程在总排空期限内最多等待 30 ms，由后台 worker 完成缓冲准备。同一场景代际只提交一组标记。Vulkan 回退路径继续用 Vulkan present fence 验证已发出的呈现。真机验收还需比较原 Vulkan 与 Metal 显示的颜色、Y 方向、触控和恢复画面。
+每轮需保留 `.log`。独占模式的后台记录应出现 `owner=metal markers completed=yes`，并确认 Metal 呈现队列与共享槽排空。场景关闭前，若 Vulkan 队列尾标记尚未准备好，主线程在总排空期限内最多等待 30 ms，由工作线程完成缓冲准备。同一场景代际只提交一组标记。Vulkan 回退路径继续用 Vulkan present fence 验证已发出的呈现。真机验收还需比较原 Vulkan 与 Metal 显示的颜色、Y 方向、触控和恢复画面。
+
+性能对照分三轮，分别设置 `-Dray.m1.present=off`、`-Dray.m1.present=bilinear` 和 `-Dray.m1.present=spatial`。三轮均加 `-Dray.m1.benchmark=true -Dray.m0b=off -Dray.m0b.worldScale=50`，隐藏 HUD，并保持相同方向、VSync、帧率上限、路线和起始热状态。`off` 使用 50% 世界分辨率、Vulkan 双线性放大和原交换链。前台保持 15 秒完成预热，再采集 960 帧。`[M1 Benchmark]` 记录半分辨率交接、全分辨率呈现输入、GUI 阶段回退、Vulkan 双线性放大次数和跳过交接的帧数。`off` 的 `vulkanBilinearCount` 应为 960。比较 Metal 显示模式时另核对实际显示间隔与 drawable 呈现统计。
 
 ## MSL 4.1 真机对照
 

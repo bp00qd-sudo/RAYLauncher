@@ -67,6 +67,7 @@ public final class M0bWorldScale {
     }
 
     public static void recordBilinear(int width, int height, int outputWidth, int outputHeight) {
+        M0bTiming.recordVulkanBilinear();
         if (outputWidth != loggedWidth || outputHeight != loggedHeight) {
             LOGGER.info("[M0b World Scale] Vulkan bilinear source={}x{} output={}x{} GUI={}x{}",
                 width, height, outputWidth, outputHeight, outputWidth, outputHeight);

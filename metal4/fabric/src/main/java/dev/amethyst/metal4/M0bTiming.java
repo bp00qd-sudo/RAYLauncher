@@ -15,11 +15,12 @@ import java.util.Locale;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
-/** One opt-in measurement window, using the same timestamp positions in both M0b modes. */
+/** One opt-in measurement window around Vulkan rendering and the surface transfer. */
 public final class M0bTiming {
     private static final Logger LOGGER = LoggerFactory.getLogger("amethyst-metal4");
     private static final String MODE = System.getProperty("ray.m0b", "off");
-    private static final boolean REQUESTED = Boolean.getBoolean("ray.m0b.benchmark") || Boolean.getBoolean("ray.m1.benchmark");
+    private static final boolean M1_REQUESTED = Boolean.getBoolean("ray.m1.benchmark");
+    private static final boolean REQUESTED = M1_REQUESTED || Boolean.getBoolean("ray.m0b.benchmark");
     private static final int SAMPLE_EVERY = 4;
     private static final int FRAME_COUNT = 960;
     private static final int QUERY_COUNT = 2 * FRAME_COUNT / SAMPLE_EVERY;
@@ -44,6 +45,8 @@ public final class M0bTiming {
     private static int frames;
     private static int capturedFrames;
     private static int scaledFrames;
+    private static int lateGuiFallbackFrames;
+    private static int vulkanBilinearCount;
     private static int queryCount;
     private static float timestampPeriod;
     private static GpuQueryPool queryPool;
@@ -51,6 +54,7 @@ public final class M0bTiming {
     private static String benchmarkMode;
     private static String benchmarkTag;
     private static boolean metalPresentation;
+    private static boolean m1Benchmark;
 
     private M0bTiming() {}
 
@@ -58,10 +62,11 @@ public final class M0bTiming {
         if (!REQUESTED || finished) return;
         if (benchmarkMode == null) {
             metalPresentation = M1Surface.isActive();
-            benchmarkMode = metalPresentation ? M1Surface.modeName() : MODE;
-            benchmarkTag = metalPresentation ? "[M1 Benchmark]" : "[M0b Benchmark]";
+            m1Benchmark = M1_REQUESTED || metalPresentation;
+            benchmarkMode = metalPresentation ? M1Surface.modeName() : (m1Benchmark ? "off" : MODE);
+            benchmarkTag = m1Benchmark ? "[M1 Benchmark]" : "[M0b Benchmark]";
         }
-        if (!metalPresentation && (!(MODE.equals("baseline") || MODE.equals("pipeline")) ||
+        if (!m1Benchmark && (!(MODE.equals("baseline") || MODE.equals("pipeline")) ||
                 Boolean.getBoolean("ray.m0b.verifyReuse"))) {
             LOGGER.warn("[M0b Benchmark] Use baseline or pipeline with slot reuse verification disabled");
             finished = true;
@@ -79,7 +84,7 @@ public final class M0bTiming {
         int frameWidth = game.getWindow().getWidth();
         int frameHeight = game.getWindow().getHeight();
         boolean eligible = game.level != null && !game.isPaused() && game.isWindowActive()
-            && game.windowSurface().isAcquired() && (metalPresentation || game.gameRenderer.useImprovedTransparency())
+            && game.windowSurface().isAcquired() && (m1Benchmark || game.gameRenderer.useImprovedTransparency())
             && frameWidth > 0 && frameHeight > 0;
         if (!eligible || missedPresent || width != frameWidth || height != frameHeight
                 || (lastPresent != 0 && now - lastPresent > PRESENT_GAP_NS)) {
@@ -117,6 +122,14 @@ public final class M0bTiming {
         scaledCaptureRecorded = captureRecorded && scaled;
     }
 
+    static void recordLateGuiFallback() {
+        if (m1Benchmark && recordingFrame && collecting) ++lateGuiFallbackFrames;
+    }
+
+    static void recordVulkanBilinear() {
+        if (m1Benchmark && recordingFrame && collecting) ++vulkanBilinearCount;
+    }
+
     public static void beforeSubmit() {
         if (timestampEncoder == null) return;
         try {
@@ -145,11 +158,13 @@ public final class M0bTiming {
             LOGGER.info("{} mode={} presentReturnIntervalMs p50={} p95={} n={} captureRecordedFrames={}",
                 benchmarkTag, benchmarkMode, milliseconds(percentile(presentIntervals, 50)),
                 milliseconds(percentile(presentIntervals, 95)), frames, capturedFrames);
-            if (metalPresentation) {
-                LOGGER.info("[M1 Benchmark] mode={} scaledCaptureFrames={} fullResolutionCaptureFrames={} skippedFrames={}",
-                    benchmarkMode, scaledFrames, capturedFrames - scaledFrames, frames - capturedFrames);
-                M1Surface.setBenchmark(false);
+            if (m1Benchmark) {
+                int fullResFrames = metalPresentation ? capturedFrames - scaledFrames : frames;
+                int skippedFrames = metalPresentation ? frames - capturedFrames : 0;
+                LOGGER.info("[M1 Benchmark] mode={} lowResBypassFrames={} fullResFrames={} lateGuiFallbackFrames={} vulkanBilinearCount={} skippedFrames={}",
+                    benchmarkMode, scaledFrames, fullResFrames, lateGuiFallbackFrames, vulkanBilinearCount, skippedFrames);
             }
+            if (metalPresentation) M1Surface.setBenchmark(false);
             waitingForQueries = true;
             queryDeadline = now + QUERY_TIMEOUT_NS;
             nextQueryPoll = now + QUERY_POLL_NS;
