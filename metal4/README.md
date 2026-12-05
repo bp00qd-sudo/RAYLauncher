@@ -70,7 +70,23 @@ gradle -p metal4/fabric check build
 
 在 `pipeline` 下测试快速切换、锁屏、加载中切换和旋转。复核 Vulkan 队列已调度、原 present 和离屏采集均已完成，返回后能继续渲染、存档和触控。M1 的独占 Metal 呈现、后续 Native MRT、轻量阴影与 Iris `final` 使用各自的验收场景。
 
-2026-12-05，iPhone 16（A18，iOS 27.3 build `24C5049f`）在 `89b064ed` 上通过真实帧交接、双槽 GPU 等待和后台排空复测。`100509Z`（`pipeline`）与 `100908Z`（`baseline`）在用户记录的 Normal 热状态下各采集 960 帧，均在待机限帧前结束。Vulkan 渲染至交换链 blit 的 P95 为 14.124 与 13.574 ms，Metal HUD 显示间隔 P95 均为 16.65 ms。完整跨队列交接耗时待测。后续在 M0b 接入轻量阴影和普通时域 2×，并在热机下比较原生 D32 与 D32S8 转换路径。
+2026-12-05，iPhone 16（A18，iOS 27.3 build `24C5049f`）在 `89b064ed` 上通过真实帧交接、双槽 GPU 等待和后台排空复测。`100509Z`（`pipeline`）与 `100908Z`（`baseline`）在用户记录的 Normal 热状态下各采集 960 帧，均在待机限帧前结束。Vulkan 渲染至交换链 blit 的 P95 为 14.124 与 13.574 ms，Metal HUD 显示间隔 P95 均为 16.65 ms。
+
+同一设备在 `c60b4e70` 的 `112012Z` 日志中采到 120 个有效样本。场景分辨率为 2556×1179，开启 OIT，关闭 Vitrail 光影，深度格式为 D32。从 Vulkan 拷贝后标记到 Metal 读回命令缓冲开始和完成的 P95 分别为 3.888 和 3.957 ms。该区间包含发布就绪信号和跨队列调度。切后台时 16 个 present fence 全部完成，原呈现与采集均已排空。
+
+### M0b 轻量阴影和普通时域 2×
+
+安装同一构建的 IPA 和诊断 JAR。设置 `-Dray.m0b=pipeline`，每次启动再选一个增强参数。
+
+| JVM 参数 | Metal 离屏输出 |
+| --- | --- |
+| `-Dray.m0b.enhance=shadow` | 半分辨率线性颜色与屏幕空间太阳接触阴影 |
+| `-Dray.m0b.enhance=temporal-d32` | 普通时域 2×，由共享 D32 降采样到半分辨率 D32 |
+| `-Dray.m0b.enhance=temporal-d32s8` | 普通时域 2×，由共享 D32 降采样并写入半分辨率 D32S8 |
+
+测试使用世界的 Vulkan 合成颜色和 `solidDepth`，jitter 为零。静态几何按当前和上一帧相机重投影，遮挡变化或颜色差异通过 reactive mask 降低历史权重。屏幕继续由 Vulkan 呈现。2556×1179 的源缩小到 1278×589，再精确放大到 2556×1178。
+
+在同一存档和白天的视角路线开启 OIT，关闭 Vitrail 光影。分别跑两个时域档，每档保持前台约 30 秒并缓慢转动视角。日志里查看 `[M0b Enhance]` 的模式、分辨率、history reset、输出哈希和运动样本。Metal 消费端 GPU P95 在预热 240 帧后每 120 个有效帧报告，包含深度准备、阴影、MetalFX 和采样。完成后导出两份 `.log`。
 
 ## MSL 4.1 真机对照
 

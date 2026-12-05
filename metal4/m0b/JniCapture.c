@@ -8,6 +8,7 @@
 static bool (*beginCapture)(int, int, int, int, uint64_t[9]);
 static void (*abortCapture)(uint64_t, bool);
 static void (*markHandoff)(uint64_t, uintptr_t, bool);
+static void (*setEnhancement)(uint64_t, uint32_t, const float *, const double *, const float *);
 
 JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeOpen(JNIEnv *env, jclass cls, jstring path) {
     (void)cls;
@@ -27,6 +28,7 @@ JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeOpen(JNIEnv *
         return JNI_FALSE;
     }
     markHandoff = dlsym(shim, "RAYVulkanM0bMarkHandoff");
+    setEnhancement = dlsym(shim, "RAYVulkanM0bSetEnhancement");
     return JNI_TRUE;
 }
 
@@ -60,5 +62,22 @@ JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeMarkHandoff(J
     (void)cls;
     if (!markHandoff) return JNI_FALSE;
     markHandoff((uint64_t)id, (uintptr_t)commandBuffer, afterCopy == JNI_TRUE);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeSetEnhancement(JNIEnv *env, jclass cls,
+        jlong id, jint mode, jfloatArray cameraMatrix, jdoubleArray cameraPosition, jfloatArray lightDirection) {
+    (void)cls;
+    if (!setEnhancement || !cameraMatrix || !cameraPosition || !lightDirection ||
+        (*env)->GetArrayLength(env, cameraMatrix) != 16 || (*env)->GetArrayLength(env, cameraPosition) != 3 ||
+        (*env)->GetArrayLength(env, lightDirection) != 3) return JNI_FALSE;
+    jfloat matrix[16];
+    jdouble position[3];
+    jfloat light[3];
+    (*env)->GetFloatArrayRegion(env, cameraMatrix, 0, 16, matrix);
+    (*env)->GetDoubleArrayRegion(env, cameraPosition, 0, 3, position);
+    (*env)->GetFloatArrayRegion(env, lightDirection, 0, 3, light);
+    if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    setEnhancement((uint64_t)id, (uint32_t)mode, matrix, position, light);
     return JNI_TRUE;
 }

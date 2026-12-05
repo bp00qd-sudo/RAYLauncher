@@ -25,7 +25,7 @@ public class GameRendererMixin {
     @ModifyArg(method = "renderLevel()V", require = 0, index = 0, at = @At(value = "INVOKE",
         target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"))
     private Matrix4f amethyst$recordProjection(Matrix4f projection) {
-        M0bFrame.recordProjection(projection);
+        M0bFrame.recordProjection(projection, gameRenderState.levelRenderState);
         return projection;
     }
 

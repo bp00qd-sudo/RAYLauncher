@@ -8,6 +8,11 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -27,13 +32,20 @@ public final class M0bFrame {
     private static final Logger LOGGER = LoggerFactory.getLogger("amethyst-metal4");
     private static final String MODE = System.getProperty("ray.m0b", "off");
     private static final boolean BASELINE = MODE.equals("baseline");
+    private static final boolean VERIFY_REUSE = Boolean.getBoolean("ray.m0b.verifyReuse");
     private static final long ALL_COMMANDS = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    private static final Matrix4f CAMERA_TO_CLIP = new Matrix4f();
+    private static final float[] CAMERA_MATRIX = new float[16];
+    private static final double[] CAMERA_POSITION = new double[3];
+    private static final float[] LIGHT_DIRECTION = new float[3];
 
     private static Method noPackWanted;
     private static Method drawingPack;
     private static boolean enabled;
     private static boolean measureHandoff = MODE.equals("pipeline") && Boolean.getBoolean("ray.m0b.measureHandoff")
-        && !Boolean.getBoolean("ray.m0b.verifyReuse");
+        && !VERIFY_REUSE;
+    private static int enhancementMode;
+    private static boolean hasEnhancementCamera;
     private static boolean eligible;
     private static boolean reachedDepth;
     private static boolean loggedMissingDepth;
@@ -75,6 +87,20 @@ public final class M0bFrame {
             }
             enabled = true;
             LOGGER.info("[M0b] World capture mode {}", MODE);
+            if (MODE.equals("pipeline") && !VERIFY_REUSE) {
+                String enhancement = System.getProperty("ray.m0b.enhance", "off");
+                enhancementMode = switch (enhancement) {
+                    case "shadow" -> 1;
+                    case "temporal-d32" -> 2;
+                    case "temporal-d32s8" -> 3;
+                    default -> 0;
+                };
+                if (enhancementMode != 0) {
+                    LOGGER.info("[M0b] Offscreen enhancement requested: {}", enhancement);
+                } else if (!enhancement.equals("off")) {
+                    LOGGER.warn("[M0b] Unknown offscreen enhancement: {}", enhancement);
+                }
+            }
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             disable(error);
         }
@@ -93,8 +119,30 @@ public final class M0bFrame {
         }
     }
 
-    public static void recordProjection(Matrix4f worldProjection) {
-        if (eligible && !loggedProjection) projection = new Matrix4f(worldProjection);
+    public static void recordProjection(Matrix4f worldProjection, LevelRenderState levelState) {
+        if (!eligible) return;
+        if (!loggedProjection) projection = new Matrix4f(worldProjection);
+        if (enhancementMode == 0) return;
+
+        CameraRenderState camera = levelState.cameraRenderState;
+        Vec3 position = camera.pos;
+        if (!camera.initialized || position == null ||
+                !Double.isFinite(position.x) || !Double.isFinite(position.y) || !Double.isFinite(position.z)) return;
+        // LevelRenderer multiplies the existing model-view stack by the camera rotation.
+        CAMERA_TO_CLIP.set(worldProjection).mul(RenderSystem.getModelViewStack()).mul(camera.viewRotationMatrix);
+        if (!CAMERA_TO_CLIP.isFinite()) return;
+        CAMERA_TO_CLIP.get(CAMERA_MATRIX);
+        CAMERA_POSITION[0] = position.x;
+        CAMERA_POSITION[1] = position.y;
+        CAMERA_POSITION[2] = position.z;
+
+        SkyRenderState sky = levelState.skyRenderState;
+        float elevation = (float) Math.cos(sky.sunAngle);
+        boolean sunUp = sky.skybox == DimensionType.Skybox.OVERWORLD && sky.rainBrightness > 0.0f && elevation > 0.0f;
+        // SkyRenderer rotates +Y by the sun angle about X, then by -90 degrees about Y.
+        LIGHT_DIRECTION[0] = sunUp ? -(float) Math.sin(sky.sunAngle) : 0.0f;
+        LIGHT_DIRECTION[1] = sunUp ? elevation : 0.0f;
+        hasEnhancementCamera = true;
     }
 
     public static void captureDepth(RenderTarget target) {
@@ -175,6 +223,7 @@ public final class M0bFrame {
             return;
         }
 
+        if (hasEnhancementCamera) setEnhancement(ticket);
         encoder.execute(commands);
         encoder.signalSemaphore(ticket.ready(), ticket.readyValue(), ALL_COMMANDS);
         logCapture(capture.color(), capture.depth(), capture.width(), capture.height());
@@ -195,6 +244,7 @@ public final class M0bFrame {
         }
         eligible = false;
         reachedDepth = false;
+        hasEnhancementCamera = false;
         projection = null;
     }
 
@@ -270,8 +320,20 @@ public final class M0bFrame {
         LOGGER.warn("[M0b Handoff] GPU timestamps require a launcher build with handoff measurement support");
     }
 
+    private static void setEnhancement(Ticket ticket) {
+        try {
+            if (nativeSetEnhancement(ticket.id(), enhancementMode, CAMERA_MATRIX, CAMERA_POSITION, LIGHT_DIRECTION)) return;
+        } catch (UnsatisfiedLinkError ignored) {
+            // The probe can continue capturing through earlier launcher builds.
+        }
+        enhancementMode = 0;
+        LOGGER.warn("[M0b] Offscreen enhancement requires a launcher build with MetalFX support");
+    }
+
     private static native boolean nativeOpen(String shimPath);
     private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
     private static native void nativeAbort(long id, boolean recordingDiscarded);
     private static native boolean nativeMarkHandoff(long id, long commandBuffer, boolean afterCopy);
+    private static native boolean nativeSetEnhancement(long id, int mode, float[] cameraMatrix, double[] cameraPosition,
+                                                        float[] lightDirection);
 }

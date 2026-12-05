@@ -163,10 +163,19 @@ build_vulkan_shim() {
     "$clang" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fvisibility=hidden \
         -std=gnu11 -Wall -Wextra -Werror "${includes[@]}" \
         -c "$native/vulkan-shim.c" -o "$tmp/vulkan-shim.o"
+    local shader
+    for shader in m0b-enhancement m0b-temporal-depth; do
+        xcrun --sdk iphoneos metal -std=metal4.1 -O2 -fno-fast-math -mios-version-min="$min_ios" \
+            -c "$native/$shader.metal" -o "$tmp/$shader.air"
+    done
+    xcrun --sdk iphoneos metallib "$tmp/m0b-enhancement.air" "$tmp/m0b-temporal-depth.air" -o "$tmp/m0b-enhancement.metallib"
+    (cd "$tmp" && xxd -i m0b-enhancement.metallib) | sed 's/^unsigned /static const unsigned /' > "$tmp/m0b-enhancement-library.inc"
     "$clangxx" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fvisibility=hidden \
-        -std=c++17 -fobjc-arc -Wall -Wextra -Werror "${includes[@]}" -framework Foundation -framework Metal \
+        -std=c++17 -fobjc-arc -Wall -Wextra -Werror "${includes[@]}" -I"$tmp" \
+        -framework Foundation -framework Metal -framework MetalFX \
         -dynamiclib -install_name @rpath/libRAYVulkan.dylib \
-        "$tmp/vulkan-shim.o" "$native/m0b-frame.mm" "$native/m0b-lifecycle.mm" -o "$stage_dir/libRAYVulkan.dylib"
+        "$tmp/vulkan-shim.o" "$native/m0b-frame.mm" "$native/m0b-lifecycle.mm" \
+        "$native/m0b-enhancement.mm" "$native/m0b-temporal.mm" -o "$stage_dir/libRAYVulkan.dylib"
 }
 
 verify_library() {
@@ -222,7 +231,7 @@ verify_library libRAYVulkan.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr \
     vkCreateInstance vkDestroyInstance vkCreateDevice vkDestroyDevice \
     vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
     vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle RAYVulkanInitialize RAYVulkanSetActive RAYVulkanEnterBackground \
-    RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort RAYVulkanM0bMarkHandoff \
+    RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort RAYVulkanM0bMarkHandoff RAYVulkanM0bSetEnhancement \
     Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive Java_net_kdt_pojavlaunch_SceneGate_awaitForeground
 verify_library libSDL3.dylib SDL_Vulkan_CreateSurface SDL_GetWindowProperties RAYSDL_AttachView
 verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options_set_include_callbacks

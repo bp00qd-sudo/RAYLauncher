@@ -518,14 +518,28 @@ EXPORT void RAYVulkanM0bAbort(uint64_t id, bool recordingDiscarded) {
     RAYM0bFrameAbort(id, recordingDiscarded);
 }
 
-EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer, bool afterCopy) {
-    if (atomic_load(&m0bMode) != M0B_PIPELINE || atomic_load(&m0bVerifyReuse)) return;
+static bool enterM0bDiagnostic(uint64_t *generation) {
+    if (atomic_load(&m0bMode) != M0B_PIPELINE || atomic_load(&m0bVerifyReuse)) return false;
     uint64_t current = atomic_load(&scene);
     for (;;) {
-        if (current & CLOSED) return;
+        if (current & CLOSED) return false;
         if (atomic_compare_exchange_weak(&scene, &current, current + 1)) break;
     }
-    RAYM0bFrameMarkHandoff(id, (VkCommandBuffer)commandBuffer, afterCopy, current >> 32);
+    if (generation) *generation = current >> 32;
+    return true;
+}
+
+EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer, bool afterCopy) {
+    uint64_t generation;
+    if (!enterM0bDiagnostic(&generation)) return;
+    RAYM0bFrameMarkHandoff(id, (VkCommandBuffer)commandBuffer, afterCopy, generation);
+    leaveDriver();
+}
+
+EXPORT void RAYVulkanM0bSetEnhancement(uint64_t id, uint32_t mode, const float *cameraToClip,
+                                      const double *cameraPosition, const float *lightDirection) {
+    if (!enterM0bDiagnostic(NULL)) return;
+    RAYM0bFrameSetEnhancement(id, mode, cameraToClip, cameraPosition, lightDirection);
     leaveDriver();
 }
 

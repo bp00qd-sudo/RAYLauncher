@@ -27,6 +27,10 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevic
     return false;
 }
 void RAYM0bFrameAbort(uint64_t id, bool discarded) { (void)id; (void)discarded; }
+void RAYM0bFrameSetEnhancement(uint64_t id, uint32_t mode, const float *worldToClip,
+                               const double *cameraPosition, const float *lightDirection) {
+    (void)id; (void)mode; (void)worldToClip; (void)cameraPosition; (void)lightDirection;
+}
 void RAYM0bFrameMarkHandoff(uint64_t id, VkCommandBuffer commands, bool afterCopy, uint64_t generation) {
     (void)id; (void)commands; (void)afterCopy; (void)generation;
 }

@@ -1,4 +1,5 @@
 #include "m0b-frame.h"
+#import "m0b-enhancement.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -73,6 +74,8 @@ struct Frame {
     uint64_t producerValue = 0;
     uint64_t waitedRelease = 0;
     size_t handoffSample = 0;
+    uint32_t enhancementMode = 0;
+    RAYM0bCamera camera{};
     bool handoffEndRecorded = false;
     bool aborted = false;
     bool recordingDiscarded = false;
@@ -148,6 +151,10 @@ struct Pool {
     bool verifyReuse = false;
     std::shared_ptr<ReuseTest> reuseTest;
     std::unique_ptr<HandoffTiming> handoff;
+    RAYM0bEnhancement *enhancement;
+    id<MTLSharedEvent> lastEnhancementRelease;
+    uint64_t lastEnhancementReleaseValue = 0;
+    bool enhancementAttempted = false;
 
     ~Pool() {
         clearResources();
@@ -166,6 +173,8 @@ struct Pool {
             slot = {};
         }
         pipeline = nil;
+        enhancement = nil;
+        lastEnhancementRelease = nil;
         queue = nil;
         metal = nil;
     }
@@ -601,7 +610,8 @@ void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const 
 }
 
 void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error,
-                    double metalStartSeconds, double metalEndSeconds, ClockSample clockAfter) {
+                    double metalStartSeconds, double metalEndSeconds, ClockSample clockAfter,
+                    RAYM0bEnhancement *enhancement, id<MTLBuffer> enhancedReadback) {
     std::lock_guard lock(poolMutex);
     if (!pool) return;
     for (Slot &slot : pool->slots) {
@@ -623,6 +633,7 @@ void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error,
             return;
         }
         const double gpuMs = (metalEndSeconds - metalStartSeconds) * 1000;
+        if (enhancedReadback) [enhancement recordReadback:enhancedReadback ticket:ticket gpuMs:gpuMs];
 
         const Sample *samples = static_cast<const Sample *>(readback.contents);
         float minimum = 1.0f;
@@ -653,7 +664,7 @@ void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error,
                     samples[(sampleGrid / 2) * sampleGrid + sampleGrid / 2].depth, gpuMs,
                     (unsigned long long)frame->waitedRelease);
         }
-        if (std::isfinite(gpuMs) && gpuMs > 0.0) {
+        if (!enhancedReadback && std::isfinite(gpuMs) && gpuMs > 0.0) {
             pool->gpuSamples[pool->gpuSampleCount++] = gpuMs;
             if (pool->gpuSampleCount == pool->gpuSamples.size()) {
                 auto &times = pool->gpuSamples;
@@ -722,6 +733,33 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     [encoder endEncoding];
     [commands endCommandBuffer];
 
+    id<MTL4CommandBuffer> enhancedCommands = nil;
+    id<MTLBuffer> enhancedReadback = nil;
+    NSMutableArray *enhancedResources = nil;
+    if (frame.enhancementMode) {
+        if (!target.enhancementAttempted) {
+            target.enhancementAttempted = true;
+            target.enhancement = [[RAYM0bEnhancement alloc] initWithDevice:target.metal width:target.width
+                height:target.height mode:frame.enhancementMode];
+        }
+        if (target.enhancement) {
+            id<MTL4CommandAllocator> enhancedAllocator = [target.metal newCommandAllocator];
+            enhancedCommands = [target.metal newCommandBuffer];
+            if (enhancedAllocator && enhancedCommands) {
+                enhancedResources = [NSMutableArray arrayWithObjects:enhancedAllocator, enhancedCommands, nil];
+                [enhancedCommands beginCommandBufferWithAllocator:enhancedAllocator];
+                enhancedReadback = [target.enhancement encodeColor:slot.color.texture depth:slot.depth.texture
+                    camera:frame.camera ticket:frame.id into:enhancedCommands retainedBy:enhancedResources];
+                [enhancedCommands endCommandBuffer];
+            }
+            if (!enhancedReadback) {
+                fprintf(stderr, "[M0b Enhance] Could not encode offscreen effects, continuing frame readback\n");
+                target.enhancement = nil;
+                enhancedCommands = nil;
+            }
+        }
+    }
+    RAYM0bEnhancement *enhancement = enhancedReadback ? target.enhancement : nil;
     const uint64_t ticket = frame.id;
     NSArray *inFlight = @[target.queue, target.pipeline, commands, allocator, arguments, residency,
                           slot.color.texture, slot.depth.texture, slot.readyEvent, slot.releaseEvent, readback];
@@ -734,17 +772,26 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
         // Dispatch avoids taking poolMutex from inside the Metal commit call.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
             (void)inFlight.count;
+            (void)enhancedResources.count;
             const ClockSample clockAfter = clockDevice && !completionError ? sampleClocks(clockDevice) : ClockSample{};
-            recordFeedback(ticket, readback, completionError, metalStartSeconds, metalEndSeconds, clockAfter);
+            recordFeedback(ticket, readback, completionError, metalStartSeconds, metalEndSeconds, clockAfter,
+                           enhancement, enhancedReadback);
         });
     }];
-    const id<MTL4CommandBuffer> batch[] = {commands};
+    const id<MTL4CommandBuffer> batch[] = {commands, enhancedCommands};
     [target.queue waitForEvent:slot.readyEvent value:frame.readyValue];
     if (id<MTLSharedEvent> testGate = startReuseTest(target, slot, frame)) {
         [target.queue waitForEvent:testGate value:1];
     }
-    [target.queue commit:batch count:1 options:options];
+    if (enhancedCommands && target.lastEnhancementRelease) {
+        [target.queue waitForEvent:target.lastEnhancementRelease value:target.lastEnhancementReleaseValue];
+    }
+    [target.queue commit:batch count:enhancedCommands ? 2 : 1 options:options];
     [target.queue signalEvent:slot.releaseEvent value:frame.readyValue];
+    if (enhancedCommands) {
+        target.lastEnhancementRelease = slot.releaseEvent;
+        target.lastEnhancementReleaseValue = frame.readyValue;
+    }
     frame.consumerQueued = true;
     slot.releaseValue = frame.readyValue;
     return true;
@@ -872,6 +919,34 @@ void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
         frame->recordingDiscarded |= recordingDiscarded;
         if (frame->handoffSample) pool->handoff->samples[frame->handoffSample - 1].completed = true;
         return;
+    }
+}
+
+void RAYM0bFrameSetEnhancement(uint64_t ticket, uint32_t mode, const float *worldToClip,
+                               const double *cameraPosition, const float *lightDirection) {
+    if (mode < 1 || mode > 3 || !worldToClip || !cameraPosition || !lightDirection) return;
+    RAYM0bCamera camera{};
+    for (size_t column = 0; column < 4; ++column) {
+        for (size_t row = 0; row < 4; ++row) {
+            const float value = worldToClip[4 * column + row];
+            if (!std::isfinite(value)) return;
+            camera.worldToClip.columns[column][row] = value;
+        }
+    }
+    for (size_t axis = 0; axis < 3; ++axis) {
+        if (!std::isfinite(cameraPosition[axis]) || !std::isfinite(lightDirection[axis])) return;
+        camera.position[axis] = cameraPosition[axis];
+        camera.sun[axis] = lightDirection[axis];
+    }
+    std::lock_guard lock(poolMutex);
+    if (!pool || pool->disabled || pool->mode != pipelineMode || pool->verifyReuse) return;
+    for (Slot &slot : pool->slots) {
+        Frame &frame = slot.current;
+        if (frame.id == ticket && !frame.aborted && !frame.consumerQueued) {
+            frame.camera = camera;
+            frame.enhancementMode = mode;
+            return;
+        }
     }
 }
 
