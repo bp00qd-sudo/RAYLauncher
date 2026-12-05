@@ -20,7 +20,9 @@ namespace {
 constexpr uint32_t pipelineMode = 2;
 constexpr uint32_t waitMode = 3;
 constexpr uint64_t producerTimeoutNs = 50 * NSEC_PER_MSEC;
-constexpr int64_t reuseHoldNs = 90 * NSEC_PER_MSEC;
+constexpr uint64_t reuseWarmupFrames = 240;
+constexpr int64_t reuseHoldMs = 180;
+constexpr int64_t reuseHoldNs = reuseHoldMs * NSEC_PER_MSEC;
 constexpr int64_t reuseObserveNs = 8 * NSEC_PER_MSEC;
 constexpr unsigned sampleGrid = 8;
 constexpr unsigned sampleCount = sampleGrid * sampleGrid;
@@ -79,6 +81,7 @@ struct ReuseTest {
     uint64_t heldValue = 0;
     uint64_t heldTicket = 0;
     std::atomic<bool> gateOpened{false};
+    std::atomic<uint64_t> blockedSuccessor{0};
     bool observationQueued = false;
 };
 
@@ -387,7 +390,7 @@ bool openReuseGate(ReuseTest &test) {
 }
 
 id<MTLSharedEvent> startReuseTest(Pool &target, const Slot &slot, const Frame &frame) {
-    if (!target.verifyReuse || reuseTestStarted) return nil;
+    if (!target.verifyReuse || reuseTestStarted || target.completed < reuseWarmupFrames) return nil;
     reuseTestStarted = true;
     auto test = std::make_shared<ReuseTest>();
     test->gate = [target.metal newSharedEvent];
@@ -402,8 +405,8 @@ id<MTLSharedEvent> startReuseTest(Pool &target, const Slot &slot, const Frame &f
     test->heldTicket = frame.id;
     target.reuseTest = test;
 
-    fprintf(stderr, "[M0b] Reuse verification holding Metal read of frame %llu for up to 90 ms\n",
-            (unsigned long long)test->heldTicket);
+    fprintf(stderr, "[M0b] Reuse verification holding Metal read of frame %llu for up to %lld ms after %llu completed frames\n",
+            (unsigned long long)test->heldTicket, (long long)reuseHoldMs, (unsigned long long)target.completed);
     // The timeout can release the independent test event while Vulkan or the
     // render thread is stalled. Neither slot timeline is signaled by the host.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, reuseHoldNs), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -435,19 +438,28 @@ void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const 
 
     const uint64_t ticket = frame.id;
     const uint64_t depthDone = frame.depthDoneValue;
+    // The other slot's intervening producer is ahead of the contested submit.
+    // Require it to finish so an earlier frame's backlog cannot look like a reuse wait.
+    const Slot &otherSlot = &slot == &target.slots[0] ? target.slots[1] : target.slots[0];
+    const Frame &intervening = otherSlot.current;
+    id<MTLSharedEvent> interveningReady = otherSlot.readyEvent;
+    const uint64_t interveningValue = intervening.id > test->heldTicket && intervening.id < ticket
+        ? intervening.readyValue : 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, reuseObserveNs), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (test->gateOpened.exchange(true)) return;
         const uint64_t ready = test->ready.signaledValue;
         const uint64_t released = test->released.signaledValue;
-        if (!openReuseGate(*test)) return;
         if (ready >= depthDone || released >= test->heldValue) {
             fprintf(stderr, "[M0b] Reuse verification FAIL: frame %llu progressed with the Metal read held (ready=%llu released=%llu)\n",
                     (unsigned long long)ticket, (unsigned long long)ready, (unsigned long long)released);
-        } else if (ready < test->heldValue) {
-            fprintf(stderr, "[M0b] Reuse verification inconclusive: Vulkan has not completed the held frame\n");
+        } else if (ready < test->heldValue || !interveningValue || interveningReady.signaledValue < interveningValue) {
+            fprintf(stderr, "[M0b] Reuse verification inconclusive: earlier Vulkan frame work is still unconfirmed\n");
         } else {
-            fprintf(stderr, "[M0b] Reuse verification PASS: frame %llu depth copy stayed blocked before value %llu while frame %llu Metal read was held\n",
+            test->blockedSuccessor.store(ticket);
+            fprintf(stderr, "[M0b] Reuse verification observed frame %llu depth copy blocked before value %llu while frame %llu Metal read was held\n",
                     (unsigned long long)ticket, (unsigned long long)depthDone, (unsigned long long)test->heldTicket);
         }
+        test->gate.signaledValue = 1;
     });
 }
 
@@ -484,6 +496,10 @@ void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error, dou
             colorHash = (colorHash ^ samples[i].rgba) * 16777619u;
         }
         const uint64_t completed = ++pool->completed;
+        if (pool->reuseTest && pool->reuseTest->blockedSuccessor.load() == ticket) {
+            fprintf(stderr, "[M0b] Reuse verification PASS: frame %llu Metal readback completed after frame %llu released its slot\n",
+                    (unsigned long long)ticket, (unsigned long long)pool->reuseTest->heldTicket);
+        }
         if (completed <= 6 || completed % 120 == 0) {
             fprintf(stderr, "[M0b] Frame %llu Metal samples=%u color=%08x D32=[%.7g,%.7g] clear=%u near-center=%.7g GPU=%.3f ms release-wait=%llu\n",
                     (unsigned long long)ticket, sampleCount, colorHash, minimum, maximum, clear,
@@ -596,7 +612,7 @@ void observeSignal(Pool &target, const VkSubmitInfo2 &submit, const VkSemaphoreS
         }
         frame.producerValue = std::max(frame.producerValue, signal.value);
         slot.initialized = true;
-        if (signal.value == frame.depthDoneValue && target.verifyReuse) {
+        if (signal.value == frame.depthDoneValue && target.verifyReuse && allowMetal) {
             observeReuseTest(target, slot, frame, submit);
         }
         if (signal.value == frame.readyValue && !frame.aborted && !frame.consumerQueued) {

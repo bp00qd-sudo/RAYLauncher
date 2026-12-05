@@ -36,7 +36,9 @@ public final class M0bFrame {
     private static boolean reachedDepth;
     private static boolean loggedMissingDepth;
     private static boolean loggedMissingColor;
-    private static boolean loggedCapture;
+    private static boolean loggedAttachments;
+    private static boolean loggedInvalidProjection;
+    private static boolean loggedProjection;
     private static Matrix4f projection;
     private static Frame frame;
 
@@ -90,7 +92,7 @@ public final class M0bFrame {
     }
 
     public static void recordProjection(Matrix4f worldProjection) {
-        if (eligible && !loggedCapture) projection = worldProjection;
+        if (eligible && !loggedProjection) projection = new Matrix4f(worldProjection);
     }
 
     public static void captureDepth(RenderTarget target) {
@@ -229,11 +231,22 @@ public final class M0bFrame {
     }
 
     private static void logCapture(VulkanGpuTexture color, VulkanGpuTexture depth, int width, int height) {
-        if (loggedCapture) return;
-        LOGGER.info("[M0b] World attachments mode={} color={} solidDepth={} size={}x{} projection={}",
-            MODE, color.getFormat(), depth.getFormat(), width, height,
-            projection == null ? "unavailable" : Arrays.toString(projection.get(new float[16])));
-        loggedCapture = true;
+        if (!loggedAttachments) {
+            LOGGER.info("[M0b] World attachments mode={} color={} solidDepth={} size={}x{}",
+                MODE, color.getFormat(), depth.getFormat(), width, height);
+            loggedAttachments = true;
+        }
+        if (loggedProjection) return;
+        if (projection == null || !projection.isFinite()) {
+            if (!loggedInvalidProjection) {
+                LOGGER.warn("[M0b] World projection {}. Waiting for a frame with a finite projection",
+                    projection == null ? "unavailable" : Arrays.toString(projection.get(new float[16])));
+                loggedInvalidProjection = true;
+            }
+            return;
+        }
+        LOGGER.info("[M0b] World projection={}", Arrays.toString(projection.get(new float[16])));
+        loggedProjection = true;
     }
 
     private static void disable(Throwable error) {
