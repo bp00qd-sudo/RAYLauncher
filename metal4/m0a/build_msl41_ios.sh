@@ -26,8 +26,8 @@ xcrun --sdk iphoneos clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min
 
 shadow="$repo_dir/metal4/packs/amethyst.sun-shadow/lighting.metal"
 cp "$shadow" "$app/lighting.metal"
-xcrun --sdk iphoneos metal -std=metal4.1 -mios-version-min=27.0 -c "$shadow" -o "$tmp/lighting.air"
-xcrun --sdk iphoneos metallib "$tmp/lighting.air" -o "$tmp/lighting.metallib"
+bash "$repo_dir/metal4/build_ios.sh" "$tmp/metal4"
+unzip -p "$tmp/metal4/amethyst.sun-shadow.metal4pack" lighting.metallib > "$app/lighting.metallib"
 
 cp "$script_dir/Info.plist" "$app/Info.plist"
 plutil -replace CFBundleDisplayName -string 'Amethyst MSL 4.1' "$app/Info.plist"
@@ -36,7 +36,6 @@ plutil -replace CFBundleIdentifier -string org.angelauramc.amethyst.msl41 "$app/
 plutil -replace CFBundleName -string AmethystMSL41 "$app/Info.plist"
 plutil -replace CFBundleShortVersionString -string 0.1 "$app/Info.plist"
 plutil -replace CFBundleVersion -string 1 "$app/Info.plist"
-plutil -replace MinimumOSVersion -string 27.0 "$app/Info.plist"
 revision="${GITHUB_SHA:-$(git -C "$repo_dir" rev-parse --short=12 HEAD)}"
 if [[ -n "$(git -C "$repo_dir" status --porcelain)" ]]; then revision="${revision}-local"; fi
 plutil -insert ProbeRevision -string "$revision" "$app/Info.plist"

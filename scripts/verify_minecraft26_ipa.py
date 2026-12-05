@@ -16,6 +16,10 @@ from zipfile import BadZipFile, ZipFile
 from m0a_baseline import JAVA_RUNTIME, JNA_NATIVE_VERSION, JNA_VERSION, PACKAGED_NATIVE, file_digest
 
 
+IOS_MINIMUM = "27.0"
+IOS_SDK = "27.2"
+SUN_SHADOW_PACK = "amethyst.sun-shadow.metal4pack"
+
 NATIVE_SYMBOLS = {
     "liblwjgl.dylib": (
         "JNI_OnLoad", "Java_org_lwjgl_system_MemoryUtil_ngetPageSize",
@@ -71,17 +75,18 @@ def version_tuple(version):
     return fields + (0,) * (3 - len(fields))
 
 
-def verify_macho(path, min_os, exact_version=False, require_sdk=False):
+def verify_macho(path, prebuilt=False):
     require(tool("xcrun", "lipo", "-archs", path).strip() == "arm64", f"{path.name}: expected arm64")
     details = tool("xcrun", "vtool", "-show-build", path)
     fields = dict(re.findall(r"^\s*(platform|minos|sdk)\s+(\S+)", details, re.MULTILINE))
     require(fields.get("platform") == "IOS", f"{path.name}: expected the iOS device platform")
     actual = version_tuple(fields.get("minos", "999"))
-    requested = version_tuple(min_os)
-    require(actual == requested if exact_version else actual <= requested,
+    requested = version_tuple(IOS_MINIMUM)
+    require(actual <= requested if prebuilt else actual == requested,
             f"{path.name}: incompatible deployment version {fields.get('minos')}")
-    if require_sdk:
-        require(version_tuple(fields.get("sdk", "0")) == (26, 2, 0), f"{path.name}: expected iOS 26.2 SDK")
+    if not prebuilt:
+        require(version_tuple(fields.get("sdk", "0")) == version_tuple(IOS_SDK),
+                f"{path.name}: expected iOS {IOS_SDK} SDK")
     return fields
 
 
@@ -100,7 +105,7 @@ def text_digest(path):
 
 def verify_dylib(path, bundle_dir=""):
     official = path.name == "libMoltenVK.dylib"
-    details = verify_macho(path, "26.0", exact_version=not official, require_sdk=not official)
+    details = verify_macho(path, prebuilt=official)
     symbols = {line.split()[-1] for line in tool("xcrun", "nm", "-gU", path).splitlines() if line.split()}
     required = {"_" + name for name in NATIVE_SYMBOLS[path.name]}
     require(required <= symbols, f"{path.name}: missing symbols {sorted(required - symbols)}")
@@ -122,7 +127,7 @@ def verify_dylib(path, bundle_dir=""):
     return {**details, "installName": install_name, "dependencies": dependencies, "sha256": file_digest(path)}
 
 
-def verify_ipa(ipa, runtime):
+def verify_ipa(ipa, runtime, metal4):
     names = ipa.namelist()
     require(len(set(names)) == len(names), "Duplicate IPA member names")
     manifests = [name for name in names if re.fullmatch(r"Payload/[^/]+\.app/Info.plist", name)]
@@ -163,7 +168,10 @@ def verify_ipa(ipa, runtime):
             "Native runtime licenses are missing from the IPA")
     release = ipa.read(f"{java_home}release").decode()
     require(f'JAVA_RUNTIME_VERSION="{JAVA_RUNTIME}"' in release, "Java 25 release metadata mismatch")
-    with ZipFile(BytesIO(ipa.read(f"{app}amethyst.sun-shadow.metal4pack"))) as pack:
+    pack_path = f"{app}{SUN_SHADOW_PACK}"
+    pack_digest = digest_member(ipa, pack_path)
+    require(pack_digest == file_digest(metal4 / SUN_SHADOW_PACK), "Packaged shader pack differs from the MSL 4.1 build")
+    with ZipFile(BytesIO(ipa.read(pack_path))) as pack:
         descriptor = json.loads(pack.read("pipeline.json"))
         require(descriptor["id"] == "amethyst.sun-shadow" and descriptor["formatVersion"] == 1,
                 "Unexpected bundled shader pack")
@@ -173,7 +181,7 @@ def verify_ipa(ipa, runtime):
     with TemporaryDirectory(prefix="minecraft26-ipa-") as temporary:
         directory = Path(temporary)
         executable = materialize(ipa, f"{app}{info['CFBundleExecutable']}", directory)
-        executable_build = verify_macho(executable, "26.0", require_sdk=True)
+        executable_build = verify_macho(executable)
         require(version_tuple(info["MinimumOSVersion"]) == version_tuple(executable_build["minos"]),
                 "Bundle and launcher deployment versions differ")
         entitlements = plistlib.loads(tool("ldid", "-e", executable).encode())
@@ -192,7 +200,7 @@ def verify_ipa(ipa, runtime):
         native_evidence[metal.name] = verify_dylib(metal)
         for name in ("lib/libjli.dylib", "lib/server/libjvm.dylib"):
             library = materialize(ipa, f"{java_home}{name}", directory)
-            native_evidence[library.name] = {**verify_macho(library, "26.0"), "sha256": file_digest(library)}
+            native_evidence[library.name] = {**verify_macho(library, prebuilt=True), "sha256": file_digest(library)}
 
     return {
         "bundleIdentifier": info["CFBundleIdentifier"],
@@ -204,6 +212,7 @@ def verify_ipa(ipa, runtime):
         "jna": JNA_VERSION,
         "jnaNative": JNA_NATIVE_VERSION,
         "agentSha256": agent_digest,
+        "bundledShaderPack": {"name": SUN_SHADOW_PACK, "sha256": pack_digest},
         "java": manifest["java"],
         "native": native_evidence,
     }
@@ -213,11 +222,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ipa", type=Path)
     parser.add_argument("--runtime", type=Path, required=True)
+    parser.add_argument("--metal4", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     try:
         with ZipFile(args.ipa) as ipa:
-            report = verify_ipa(ipa, args.runtime)
+            report = verify_ipa(ipa, args.runtime, args.metal4)
         report["sha256"] = file_digest(args.ipa)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     except (BadZipFile, KeyError, IndexError, OSError, ValueError) as error:

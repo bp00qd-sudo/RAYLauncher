@@ -1,3 +1,7 @@
+#if defined(AMETHYST_REQUIRE_MSL_4_1) && (!defined(__METAL_VERSION__) || __METAL_VERSION__ != 410)
+#error The bundled solar shadow library requires MSL 4.1.
+#endif
+
 #include <metal_stdlib>
 using namespace metal;
 

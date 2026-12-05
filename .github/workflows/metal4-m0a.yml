@@ -5,23 +5,23 @@ on:
     paths:
       - 'metal4/**'
       - 'scripts/m0a_baseline.py'
-      - 'scripts/select_xcode_26_2.sh'
+      - 'scripts/select_xcode_27_2.sh'
       - '.github/workflows/metal4-m0a.yml'
   pull_request:
     paths:
       - 'metal4/**'
       - 'scripts/m0a_baseline.py'
-      - 'scripts/select_xcode_26_2.sh'
+      - 'scripts/select_xcode_27_2.sh'
       - '.github/workflows/metal4-m0a.yml'
   workflow_dispatch:
 
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
-      - name: Select Xcode 26.2
-        run: bash scripts/select_xcode_26_2.sh
+      - name: Select Xcode 27.2
+        run: bash scripts/select_xcode_27_2.sh
       - name: Build and verify iOS arm64 diagnostics
         run: |
           python3 scripts/m0a_baseline.py --download depends/m0a --only moltenvk

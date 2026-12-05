@@ -227,8 +227,10 @@ JOBS   ?= $(shell sysctl -n hw.logicalcpu)
 endif
 
 ifndef SDKPATH
-$(error You need to specify SDKPATH to the path of iPhoneOS.sdk. The SDK version should be 14.0 or newer.)
+$(error You need to specify SDKPATH to the path of iPhoneOS.sdk. RAYLauncher requires the iOS 27 SDK.)
 endif
+
+IOS_MIN_VERSION := 27.0
 
 all: clean native java jre assets payload package dsym
 
@@ -267,7 +269,7 @@ native: dep_mg
 		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
 		-DCMAKE_OSX_SYSROOT="$(SDKPATH)" \
 		-DCMAKE_OSX_ARCHITECTURES=arm64 \
-		-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+		-DCMAKE_OSX_DEPLOYMENT_TARGET=$(IOS_MIN_VERSION) \
 		-DCMAKE_C_FLAGS="-arch arm64" \
 		-DCONFIG_BRANCH="$(BRANCH)" \
 		-DCONFIG_COMMIT="$(COMMIT)" \
@@ -317,7 +319,7 @@ dep_mg:
 		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
 		-DCMAKE_OSX_SYSROOT="$(SDKPATH)" \
 		-DCMAKE_OSX_ARCHITECTURES=arm64 \
-		-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+		-DCMAKE_OSX_DEPLOYMENT_TARGET=$(IOS_MIN_VERSION) \
 		-DCMAKE_C_FLAGS="-arch arm64" \
 		$(SOURCEDIR)/Natives/external/MobileGlues/src/main/cpp/
 
@@ -333,7 +335,7 @@ assets:
 		xcrun actool $(SOURCEDIR)/Natives/Assets.xcassets \
 			--compile $(SOURCEDIR)/Natives/resources \
 			--platform iphoneos \
-			--minimum-deployment-target 14.0 \
+			--minimum-deployment-target $(IOS_MIN_VERSION) \
 			--app-icon AppIcon-Light \
 			--output-partial-info-plist /dev/null || exit 1; \
 	else \

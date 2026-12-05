@@ -4,17 +4,17 @@
 
 ## 构建
 
-GitHub Actions 的 **Metal 4 M0a** 工作流在 Xcode 26.2 和 Gradle 9.8.2 下构建。也可在 macOS 上执行以下命令。
+GitHub Actions 的 **Metal 4 M0a** 工作流在 Xcode 27.2、iOS 27.2 SDK 和 Gradle 9.8.2 下构建。启动器和探针最低支持 iOS 27.0。也可在 macOS 上执行以下命令。
 
 ```sh
-bash scripts/select_xcode_26_2.sh
+bash scripts/select_xcode_27_2.sh
 python3 scripts/m0a_baseline.py --download depends/m0a
 bash metal4/m0a/build_ios.sh artifacts/m0a depends/m0a/MoltenVK-ios.tar
 bash metal4/build_ios.sh artifacts/metal4
 gradle -p metal4/fabric check build
 ```
 
-为官方启动器构建 iOS IPA 时，将 `METAL4_DIST_DIR` 指向上一步的 `artifacts/metal4` 绝对路径。启动器会打包 JNI 诊断 dylib 和内置样包。
+构建启动器 IPA 时，将 `METAL4_DIST_DIR` 指向上一步的 `artifacts/metal4` 绝对路径。内置太阳阴影样包使用 MSL 4.1 编译，沿用原包格式和着色入口。Minecraft 26.3 的现有游戏渲染继续由 Vulkan Shim 和官方预编译 MoltenVK 1.4.2 提供，太阳阴影的游戏画面接入属于 M0b。
 
 ## 真机验收
 
@@ -26,7 +26,7 @@ gradle -p metal4/fabric check build
 
 开发 IPA 支持启动器本地账户下载。手动构建同类 IPA 时，给 `make package` 加上 `ALLOW_LOCAL_DOWNLOADS=1`。
 
-从 **Minecraft 26.3 iOS development IPA** 工作流同一次运行下载两个产物。解压 `raylauncher-minecraft26-dev-*` 后，把其中的 `RAYLauncher-Minecraft26-dev.ipa` 交给 SideStore。该 IPA 使用上游的 `org.angelauramc.amethyst` 标识，已有同标识的安装请先备份实例。`verification.json` 记录打包校验及 IPA 的 SHA-256。解压 `raylauncher-minecraft26-fabric-*` 后，把其中的 `amethyst-metal4-fabric-*.jar` 放入测试实例的 `mods/`。
+从 **Minecraft 26.3 iOS development IPA** 工作流同一次运行下载两个产物。解压 `raylauncher-minecraft26-dev-*` 后，把其中的 `RAYLauncher-Minecraft26-dev.ipa` 交给 SideStore。用原签名身份覆盖安装，以沿用 `org.angelauramc.amethyst` 的应用容器和实例目录。`verification.json` 记录打包校验及 IPA 的 SHA-256。解压 `raylauncher-minecraft26-fabric-*` 后，把其中的 `amethyst-metal4-fabric-*.jar` 放入测试实例的 `mods/`。
 
 记录 iPhone 型号、iOS 版本及 build、SideStore 签名方式、实际签名中的 `get-task-allow`、内存与扩展虚拟地址权限、JIT 工具版本和 IPA 的 SHA-256。开发包使用 Java `25.0.5.0.3`，包含 iOS 镜像代码缓存的 `UpcallStub` 修复。JVM 崩溃时，把 Documents/Logs 里的启动器 `.log` 和同名开头的 `-hs_err_pid*.log` 一起保留。每次退出并重新打开应用后再切换测试配置。 [OpenJDK 修复](https://github.com/AngelAuraMC/angelauramc-openjdk-build/pull/17) · [运行时构建](https://github.com/Raymon82777/angelauramc-openjdk-build/actions/runs/40983874476)
 
@@ -52,7 +52,7 @@ gradle -p metal4/fabric check build
 4. **Vitrail 旁路。** 在同一模组组上加入 Vitrail `0.13.0-beta` 的 26.3 构建。在标题画面打开 Vitrail，切到「光影：已禁用」并应用，确认 `vitrail/pack.txt` 的 `enabled=false`。如果此前选过光影包，记录文件中的选包行，关闭并重开后选包应保留。在视频设置的 Quality 页开启「改进透明显示」并应用，再进入世界。首帧日志应有 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。
 5. **Complementary 预检。** 在复制的实例中，从 Modrinth 下载并导入原版 Complementary Unbound r5.9 ZIP。用 `baseline.json` 的哈希核对 ZIP。选 `LOW`，在 Vitrail 界面开启光影后重新进世界，收集实际 Vulkan 日志、`drawingPack=true` 和画面。记录编译失败或回退原因。 [Complementary Unbound r5.9](https://modrinth.com/shader/complementary-unbound/version/w6dISYOd)
 
-验收时打开启动器设置中的「检查游戏完整性」。`baseline.json` 包含 Fabric、Sodium、Vitrail 和 Complementary 的下载地址与摘要。报告同时保存启动器和游戏日志，并注明测试的系统版本。iOS 27.3 的结果单独记录，iOS 26 目标仍需在该系统上运行。
+验收时打开启动器设置中的「检查游戏完整性」。`baseline.json` 包含 Fabric、Sodium、Vitrail 和 Complementary 的下载地址与摘要。报告同时保存启动器和游戏日志，并注明测试的 iOS 27 小版本和构建号。
 
 游戏内 Vulkan 帧发布、独占 Metal 呈现、Native MRT 与 Iris `final` 交接待实现。安全启动状态机的单元测试覆盖尝试残留、隔离规则和真实帧计数，实际游戏呈现与前后台事件仍待接入。
 
@@ -60,6 +60,6 @@ gradle -p metal4/fabric check build
 
 用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)
 
-验收日志应包含 MSL 4.0 和 4.1 的库、计算管线与 64 个整数的 GPU 读回均为 `PASS`，两种版本的输出一致，太阳阴影的 MSL 4.1 库和管线均为 `PASS`，且最终状态为 `status=0 interrupted=no`。太阳阴影的画面和性能由后续游戏场景验证。
+验收日志应包含 MSL 4.0 和 4.1 的库、计算管线与 64 个整数的 GPU 读回均为 `PASS`，两种版本的输出一致。太阳阴影源码与随启动器构建的预编译 MSL 4.1 样包均需通过库加载和管线创建，最终状态为 `status=0 interrupted=no`。太阳阴影的画面和性能由后续游戏场景验证。
 
 2026-11-29，iPhone 16（A18，iOS 27.3 build `24C5049f`）上的 `55d8dafe` 探针通过以上检查。MSL 4.0 和 4.1 的 64 个读回值全部一致，太阳阴影库和管线均创建成功。

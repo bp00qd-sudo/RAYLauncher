@@ -28,6 +28,24 @@ NSString *ComparisonSource(NSString *expectedLanguage) {
          "}\n", expectedLanguage];
 }
 
+id<MTLComputePipelineState> BuildPipeline(id<MTL4Compiler> compiler, id<MTLLibrary> library,
+                                         NSString *entry, NSString *label) {
+    if (!library) return nil;
+
+    MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
+    function.library = library;
+    function.name = entry;
+    MTL4ComputePipelineDescriptor *pipelineDescriptor = [MTL4ComputePipelineDescriptor new];
+    pipelineDescriptor.computeFunctionDescriptor = function;
+    NSError *error = nil;
+    CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
+    id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:pipelineDescriptor
+        compilerTaskOptions:nil error:&error];
+    AmethystM0Log(@"[MSL] %@ pipeline %@ (%.2f ms) %@", label, pipeline ? @"PASS" : @"FAIL",
+                  (CFAbsoluteTimeGetCurrent() - started) * 1000, error ?: @"");
+    return pipeline;
+}
+
 id<MTLComputePipelineState> CompilePipeline(id<MTL4Compiler> compiler, MTLLanguageVersion language,
                                            NSString *source, NSString *entry, NSString *label) {
     MTLCompileOptions *options = [MTLCompileOptions new];
@@ -41,20 +59,7 @@ id<MTLComputePipelineState> CompilePipeline(id<MTL4Compiler> compiler, MTLLangua
     id<MTLLibrary> library = [compiler newLibraryWithDescriptor:libraryDescriptor error:&error];
     AmethystM0Log(@"[MSL] %@ library %@ (%.2f ms) %@", label, library ? @"PASS" : @"FAIL",
                   (CFAbsoluteTimeGetCurrent() - started) * 1000, error ?: @"");
-    if (!library) return nil;
-
-    MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
-    function.library = library;
-    function.name = entry;
-    MTL4ComputePipelineDescriptor *pipelineDescriptor = [MTL4ComputePipelineDescriptor new];
-    pipelineDescriptor.computeFunctionDescriptor = function;
-    error = nil;
-    started = CFAbsoluteTimeGetCurrent();
-    id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:pipelineDescriptor
-        compilerTaskOptions:nil error:&error];
-    AmethystM0Log(@"[MSL] %@ pipeline %@ (%.2f ms) %@", label, pipeline ? @"PASS" : @"FAIL",
-                  (CFAbsoluteTimeGetCurrent() - started) * 1000, error ?: @"");
-    return pipeline;
+    return BuildPipeline(compiler, library, entry, label);
 }
 
 enum class Result { Pass, Fail, Stopped, Timeout };
@@ -202,6 +207,16 @@ int AmethystRunMSLProbe(void) {
         return failures + 1;
     }
     if (!CompilePipeline(compiler, MTLLanguageVersion4_1, shadow, @"amethystSunShadow", @"sun-shadow MSL 4.1")) {
+        ++failures;
+    }
+
+    if (!AmethystM0ShouldRun()) return failures + 1;
+    NSURL *libraryURL = [NSBundle.mainBundle URLForResource:@"lighting" withExtension:@"metallib"];
+    error = nil;
+    id<MTLLibrary> library = libraryURL ? [device newLibraryWithURL:libraryURL error:&error] : nil;
+    AmethystM0Log(@"[MSL] packaged sun-shadow MSL 4.1 library %@ %@",
+                  library ? @"PASS" : @"FAIL", error.localizedDescription ?: (libraryURL ? @"" : @"lighting.metallib missing"));
+    if (!BuildPipeline(compiler, library, @"amethystSunShadow", @"packaged sun-shadow MSL 4.1")) {
         ++failures;
     }
     return failures;

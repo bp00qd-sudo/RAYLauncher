@@ -136,19 +136,13 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
     __block int optionWidth = width;
     __block int optionHeight = height;
     if (minecraft26) {
-        if (@available(iOS 26.0, *)) {
-            if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
-                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]] ||
-                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libjnidispatch.dylib"]] ||
-                ![fm fileExistsAtPath:vulkanShimPath] ||
-                ![fm fileExistsAtPath:agent26Path]) {
-                UIKit_returnToSplitView();
-                showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires the RAYLauncher iOS runtime build.");
-                return 1;
-            }
-        } else {
+        if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
+            ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]] ||
+            ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libjnidispatch.dylib"]] ||
+            ![fm fileExistsAtPath:vulkanShimPath] ||
+            ![fm fileExistsAtPath:agent26Path]) {
             UIKit_returnToSplitView();
-            showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires iOS 26 or later in RAYLauncher.");
+            showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires the RAYLauncher iOS runtime build.");
             return 1;
         }
         // Keep driver submission inside the Vulkan entries tracked by the shim.

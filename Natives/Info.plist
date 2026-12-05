@@ -172,7 +172,7 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>MinimumOSVersion</key>
-	<string>14.0</string>
+	<string>27.0</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_altserver._tcp</string>

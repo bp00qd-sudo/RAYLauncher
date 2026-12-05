@@ -8,7 +8,10 @@ on:
       - 'metal4/m0a/Info.plist'
       - 'metal4/m0a/MSLProbe.*'
       - 'metal4/m0a/build_msl41_ios.sh'
+      - 'metal4/build_ios.sh'
+      - 'metal4/packs/amethyst.sun-shadow/pipeline.json'
       - 'metal4/packs/amethyst.sun-shadow/lighting.metal'
+      - 'scripts/select_xcode_27_2.sh'
       - '.github/workflows/metal-msl41.yml'
   workflow_dispatch:
 
@@ -18,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 27.2
-        run: sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+        run: bash scripts/select_xcode_27_2.sh
       - name: Build and verify the iOS arm64 MSL probe
         run: bash metal4/m0a/build_msl41_ios.sh artifacts/msl41
       - uses: actions/upload-artifact@v4

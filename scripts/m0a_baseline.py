@@ -282,8 +282,10 @@ def main():
             "lwjgl_version": "3.4.3",
             "jna_version": JNA_VERSION,
             "jna_native_version": JNA_NATIVE_VERSION,
-            "xcode_version": "26.2",
-            "ios_sdk_version": "26.2",
+            "xcode_version": "27.2",
+            "ios_sdk_version": "27.2",
+            "ios_minimum_version": "27.0",
+            "metal_shading_language_version": "4.1",
         }, indent=2))
         return 0
 

@@ -28,14 +28,14 @@ permissions:
 
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Select Xcode 26.2
-        run: bash scripts/select_xcode_26_2.sh
+      - name: Select Xcode 27.2
+        run: bash scripts/select_xcode_27_2.sh
       - name: Test launcher options on fresh and existing instances
         run: |
           test_dir="$(mktemp -d)"
@@ -87,7 +87,7 @@ jobs:
           mkdir -p artifacts/minecraft26
           mv artifacts/org.angelauramc.amethyst-1.0-ios.ipa artifacts/minecraft26/RAYLauncher-Minecraft26-dev.ipa
           python3 scripts/verify_minecraft26_ipa.py artifacts/minecraft26/RAYLauncher-Minecraft26-dev.ipa \
-            --runtime depends/minecraft26 --report artifacts/minecraft26/verification.json
+            --runtime depends/minecraft26 --metal4 depends/metal4 --report artifacts/minecraft26/verification.json
           python3 scripts/m0a_baseline.py > artifacts/minecraft26/baseline.json
       - uses: actions/upload-artifact@v4
         with:

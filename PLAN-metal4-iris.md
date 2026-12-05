@@ -1,4 +1,4 @@
-# Amethyst iOS 26 原生 Metal 4 与 Iris 光影实施计划
+# Amethyst iOS 27 Metal 4.1 与 Iris 光影实施计划
 
 ## 1. 交付目标
 
@@ -6,10 +6,10 @@
 
 | 项目 | 首版基线 |
 | --- | --- |
-| 主验收设备 | iPhone 16（A18、60 Hz），固定实测的 iOS 26 小版本、签名和运行时配置 |
+| 主验收设备 | iPhone 16（A18、60 Hz），固定实测的 iOS 27 小版本、签名和运行时配置 |
 | 补充设备 | iPhone 16 Pro（A18 Pro、最高 120 Hz），单独记录实际刷新率与档位 |
 | 启动器 | 以 Amethyst-iOS `f98c413` 为接入参考，复用 Prisma `147a119` 的 SDL3／UIKit 接入 |
-| 游戏与工具链 | Minecraft 26.3、Java 25、LWJGL 3.4.3、MoltenVK v1.4.2、`macos-26` 与 Xcode 26.2 |
+| 游戏与工具链 | Minecraft 26.3、Java 25、LWJGL 3.4.3、官方预编译 MoltenVK v1.4.2、Xcode 27.2、iOS 27.2 SDK、MSL 4.1 |
 | 共用模组 | Fabric Loader 0.19.5、配套 Fabric API、Sodium 0.9.2、Vitrail 0.13.0-beta。CI 固定全部构建号 |
 | 原生默认档 | Sodium 光栅、26.3 OIT 或通过对照的独立透明层、2-bit 稀疏体素 DDA、按 M0b 预算选择联合降噪超分或轻量遮挡滤波加普通时域超分。以 60 个真实显示帧／秒为优化目标 |
 | 原生精细档 | 在默认档基础上叠加近景 Apple9 硬件光追加速结构（BLAS／TLAS），按设备能力与 48 MiB 预算上限启用。通过独立真机预算的设备可启用联合降噪超分 |
@@ -124,7 +124,7 @@ flowchart LR
 - 初始用 `CAMetalDisplayLink.preferredFrameLatency = 1.0`，以 `2.0` 做诊断对照。用 `targetTimestamp` 判断能否调用 `present()`，记录 `targetPresentationTimestamp` 和实际 `presentedTime`。队列对 drawable 依次等待、提交、发信号并调用一次 `present()`。每对真帧最多插入一帧，最多保留一个待显示帧对。两帧能赶上各自的截止时间时先显示中间帧，再显示当前真帧。额外显示等待计入输入延迟。真实触控界面带 UIKit 虚拟按键时的合成等待按第 7 节实测。 [首选帧延迟](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframelatency) · [显示截止时间](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/update/targettimestamp) · [drawable 信号](https://developer.apple.com/documentation/metal/mtl4commandqueue/signaldrawable(_:))
 - **ProMotion。** 在 `Info.plist` 启用 `CADisableMinimumFrameDurationOnPhone`，在 iPhone 16 Pro 用 `CAMetalDisplayLink.preferredFrameRateRange` 请求最高 120 Hz。按实际回调和 `presentedTime` 核对有效刷新率，实际节奏达不到时采用已验证的 60 Hz 节奏。 [Apple ProMotion 配置](https://developer.apple.com/documentation/quartzcore/optimizing-iphone-and-ipad-apps-to-support-promotion-displays)
 
-### iOS 26 运行时与内存
+### iOS 27 运行时与内存
 
 M0a 固定 iOS 小版本、Java 25 构建、签名、已安装 entitlement 和可用 JIT 环境。沿用 Amethyst 在 iOS 26 的 `-XX:+MirrorMappedCodeCache` 配置并验证代码缓存、唯一 Mixin 适配层、JNI ABI 及实际 Vulkan 后端。发布记录注明经真机验证的配置。 [Amethyst Java 启动代码](https://github.com/AngelAuraMC/Amethyst-iOS/blob/f98c4133c72d39e06ceac42b57cc4477c52105fc/Natives/JavaLauncher.m#L263-L274)
 
@@ -176,7 +176,7 @@ M0a 固定 iOS 小版本、Java 25 构建、签名、已安装 entitlement 和�
 
 ## 8. CI、版本演进和已有证据
 
-- **CI。** 在 GitHub Actions `macos-26` 显式运行 `sudo xcode-select --switch /Applications/Xcode_26.2.app/Contents/Developer`，校验 Xcode 26.2 和 iOS 26.2 SDK 版本。构建 Fabric Mixin、JNI／MoltenVK 桥、Metal 内核及项目 MSL，校验 Metal 内核的依赖边界、IPA 的 `arm64`、最低系统版本、iOS LWJGL／shaderc 和实际签名的 entitlement。 [GitHub Runner 镜像](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)
+- **CI。** 在 GitHub Actions `xcode-27` 上选择 Xcode 27.2 和 iOS 27.2 SDK。使用 iOS 27.0 部署目标构建启动器及自建运行时，打包官方 MoltenVK 和 MSL 4.1 内置样包。校验 IPA 的 `arm64`、最低系统版本、打包的 Vulkan Shim、原生依赖和签名权限。
 - **版本维护。** 按 Minecraft、Sodium 和 Vitrail 版本维护 Mixin 钩子、区块事件和帧附件契约。既有静态检查显示 26.4-pre-2 的 `VulkanDevice.createSurface` 新增布尔参数，Vitrail 0.13 的 26.3 构建声明上限为 `<26.4`。后续 RenderPearl 原生 Metal 后端负责提供相同帧契约和兼容的 Iris 上游路径，先按瓶颈实测与回归结果立项。 [26.4-pre-2 官方清单](https://piston-meta.mojang.com/v1/packages/c065b489e743461297dacc2c323dad80036a9d69/26.4-pre-2.json) · [Vitrail 安装矩阵](https://github.com/avpbynf/vitrail-shaders/blob/v0.13.0-beta/INSTALL.md)
 - **既有 Windows 验证记录。** Apple Metal Developer Tools 已将太阳遮挡测试编译成 iOS 26 `.metallib`。Complementary Unbound r5.9 的 `gbuffers_terrain`、`shadow`、`deferred1`、`composite7` 和 `final` 经 Vitrail 0.13 展开与翻译，再用 26.3 随附版本的 shaderc 和 SPIRV-Cross 生成 iOS MSL。五个 Pass 的顶点和片段已分别链接为 iOS 26 `.metallib`。探针对各阶段使用不同入口名，并抑制了两处片段着色器的未使用变量告警。
 - **待验收。** 当前工作区保存计划文档。接入依据为公开基线和既有离线编译记录。跨 API 同步、Sodium 的 MRT 与 OIT 接入、联合降噪、Iris 整包、热机帧率和内存由 M0a 至 M3 的 iPhone 16 测试确认。

@@ -14,8 +14,8 @@ source "$script_dir/native-pins.env"
 
 xcode_version="$(xcodebuild -version)"
 sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
-if [[ "$(head -n 1 <<< "$xcode_version")" != 'Xcode 26.2' || "$sdk_version" != '26.2' ]]; then
-    printf 'Expected Xcode 26.2 and iPhoneOS SDK 26.2. Found %s, SDK %s\n' "$xcode_version" "$sdk_version" >&2
+if [[ "$(head -n 1 <<< "$xcode_version")" != 'Xcode 27.2' || "$sdk_version" != '27.2' ]]; then
+    printf 'Expected Xcode 27.2 and iPhoneOS SDK 27.2. Found %s, SDK %s\n' "$xcode_version" "$sdk_version" >&2
     exit 1
 fi
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -23,7 +23,7 @@ clang="$(xcrun --sdk iphoneos --find clang)"
 clangxx="$(xcrun --sdk iphoneos --find clang++)"
 ar="$(xcrun --sdk iphoneos --find ar)"
 ranlib="$(xcrun --sdk iphoneos --find ranlib)"
-min_ios=26.0
+min_ios=27.0
 if [[ ! -f "$jdk/include/jni.h" || ! -f "$jdk/include/darwin/jni_md.h" ]]; then
     printf 'JDK 25 Darwin JNI headers unavailable in %s\n' "$jdk" >&2
     exit 1
@@ -169,7 +169,7 @@ verify_library() {
     build="$(xcrun vtool -show-build "$path")"
     [[ "$build" == *'platform IOS'* ]]
     if [[ "$name" != 'libMoltenVK.dylib' ]]; then
-        [[ "$build" == *'minos 26.0'* && "$build" == *'sdk 26.2'* ]]
+        [[ "$build" == *"minos $min_ios"* && "$build" == *"sdk $sdk_version"* ]]
     else
         install_name='@rpath/MoltenVK.framework/MoltenVK'
     fi
