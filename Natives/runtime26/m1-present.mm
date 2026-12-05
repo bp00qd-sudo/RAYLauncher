@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -22,6 +23,7 @@ namespace {
 
 constexpr size_t sampleCount = 120;
 constexpr size_t maxPendingFrames = 2;
+constexpr uint64_t maxInFlightPresents = 2;
 constexpr auto acquireBudget = std::chrono::milliseconds(17);
 constexpr MTLPixelFormat drawableFormat = MTLPixelFormatBGRA8Unorm;
 constexpr MTLPixelFormat spatialFormat = MTLPixelFormatRGBA8Unorm;
@@ -57,6 +59,13 @@ struct Statistics {
     uint64_t deadlineMisses = 0;
     uint64_t dropped = 0;
     uint64_t acquireTimeouts = 0;
+    uint64_t queueBusy = 0;
+    uint64_t noDrawable = 0;
+    uint64_t noFrame = 0;
+    uint64_t producerWaitSkipped = 0;
+    uint64_t submittedWaitingForProducer = 0;
+    uint64_t drawRejected = 0;
+    uint64_t encodeLate = 0;
     double lastPresented = 0;
     std::array<double, sampleCount> displayMs{};
     std::array<double, sampleCount> gpuMs{};
@@ -87,6 +96,7 @@ struct Presenter {
     bool spatialPrepared = false;
     std::deque<Frame> pending;
     Statistics stats;
+    std::atomic<uint64_t> lockMisses{0};
     uint64_t generation = 0;
     uint64_t lastSelected = 0;
     bool active = false;
@@ -114,6 +124,11 @@ const char *modeName(uint32_t mode) {
 bool idle(const Presenter &state) {
     return (!state.workDone || state.workDone.signaledValue >= state.workSubmitted) &&
         (!state.lastRelease || state.lastRelease.signaledValue >= state.lastReleaseValue);
+}
+
+dispatch_queue_t presentationCallbacks() {
+    static dispatch_queue_t queue = dispatch_queue_create("dev.raylauncher.m1.presented", DISPATCH_QUEUE_SERIAL);
+    return queue;
 }
 
 void updatePausedOnMain() {
@@ -270,6 +285,12 @@ void recordPresented(uint64_t frameID, uint64_t generation, double timestamp, do
                 (unsigned long long)stats.presented, (unsigned long long)stats.repeated,
                 (unsigned long long)stats.deadlineMisses, (unsigned long long)stats.dropped,
                 (unsigned long long)stats.acquireTimeouts);
+            fprintf(stderr, "[M1 Present] Scene totals queue-busy=%llu no-drawable=%llu no-frame=%llu "
+                "producer-wait-skipped=%llu submitted-waiting-for-producer=%llu draw-rejected=%llu encode-late=%llu lock-miss=%llu\n",
+                (unsigned long long)stats.queueBusy, (unsigned long long)stats.noDrawable,
+                (unsigned long long)stats.noFrame, (unsigned long long)stats.producerWaitSkipped,
+                (unsigned long long)stats.submittedWaitingForProducer, (unsigned long long)stats.drawRejected,
+                (unsigned long long)stats.encodeLate, (unsigned long long)state.lockMisses.load(std::memory_order_relaxed));
             stats.displayCount = 0;
         }
     }
@@ -382,6 +403,7 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     // The display callback can miss its submission window while encoding.
     if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
         ++state.stats.deadlineMisses;
+        ++state.stats.encodeLate;
         return false;
     }
 
@@ -402,7 +424,7 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     }];
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
         const double time = presented.presentedTime;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        dispatch_async(presentationCallbacks(), ^{
             recordPresented(frameID, generation, time, targetPresentation);
         });
     }];
@@ -432,24 +454,46 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
     std::deque<Frame> dropped;
     {
         std::unique_lock lock(state.mutex, std::try_to_lock);
-        if (!lock.owns_lock() || link != state.link || !state.active || state.failed) return;
+        if (!lock.owns_lock()) {
+            state.lockMisses.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (link != state.link || !state.active || state.failed) return;
         state.token = true;
         state.displayTick.notify_all();
-        if (!idle(state) || !update.drawable) {
+        if (!update.drawable) {
+            ++state.stats.noDrawable;
+            ++state.stats.repeated;
+            return;
+        }
+        if (state.pending.empty()) {
+            ++state.stats.noFrame;
             ++state.stats.repeated;
             return;
         }
 
-        // A newer pending frame can still be writing. Choose the newest completed source.
-        auto selected = std::find_if(state.pending.rbegin(), state.pending.rend(), [&](const Frame &frame) {
+        // Prefer the newest completed source. An idle queue can wait for one accepted Vulkan submission.
+        const auto selected = std::find_if(state.pending.rbegin(), state.pending.rend(), [](const Frame &frame) {
             return frame.ready.signaledValue >= frame.readyValue;
         });
-        if (selected == state.pending.rend()) {
+        const bool waitingForProducer = selected == state.pending.rend();
+        const Frame &candidate = waitingForProducer ? state.pending.front() : *selected;
+
+        const uint64_t completed = state.workDone.signaledValue;
+        const uint64_t inFlight = state.workSubmitted - std::min(state.workSubmitted, completed);
+        const bool spatial = candidate.mode == RAYM1PresentSpatial;
+        if (inFlight >= maxInFlightPresents || (spatial && !idle(state))) {
+            ++state.stats.queueBusy;
+            ++state.stats.repeated;
+            return;
+        }
+        if (waitingForProducer && (spatial || inFlight != 0)) {
+            ++state.stats.producerWaitSkipped;
             ++state.stats.repeated;
             return;
         }
 
-        const Frame frame = *selected;
+        const Frame frame = candidate;
         while (state.pending.front().id != frame.id) {
             dropped.push_back(state.pending.front());
             state.pending.pop_front();
@@ -457,8 +501,11 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
         state.pending.pop_front();
         state.lastSelected = frame.id;
         if (!draw(state, frame, update)) {
+            ++state.stats.drawRejected;
             ++state.stats.repeated;
             dropped.push_back(frame);
+        } else if (waitingForProducer) {
+            ++state.stats.submittedWaitingForProducer;
         }
         state.stats.dropped += dropped.size();
     }
@@ -622,6 +669,7 @@ void RAYM1PresentSetActive(bool active, uint64_t generation) {
         if (state.active == active && state.generation == generation) return;
         if (active && generation != state.generation) {
             state.stats = {};
+            state.lockMisses.store(0, std::memory_order_relaxed);
             state.lastSelected = 0;
         }
         state.active = active;
