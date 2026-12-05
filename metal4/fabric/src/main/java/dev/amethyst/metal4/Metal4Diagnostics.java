@@ -24,6 +24,7 @@ public final class Metal4Diagnostics implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        M0bWorldScale.initialize();
         try {
             System.loadLibrary("amethyst_metal4");
             long input = 0x123456789abcdef0L;

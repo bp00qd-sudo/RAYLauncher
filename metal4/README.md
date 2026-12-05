@@ -92,6 +92,12 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 
 离屏增强最多允许一帧 GPU 工作在途。前一帧仍在执行时跳过增强，两个共享槽不可用时跳过采集。日志用 `Skipped offscreen effect` 和 `Skipped capture` 记录次数，连续性中断会重置历史。后台排空以 GPU 的就绪和释放值为准。复测掉帧和切后台时可优先跑一次 D32S8，发回日志用于检查跳帧与排空结果。
 
+### 半分辨率 Vulkan 对照
+
+沿用 `378e1b5e` 或更新的开发 IPA，在 Fabric 实例的 `mods/` 中换用 `amethyst-metal4-fabric-0.2.1-m0b.jar`。使用 Vitrail `0.13.0-beta+mc26.3`，在标题画面禁用光影，开启「改进透明显示」。两轮均使用 `-Dray.m0b=baseline -Dray.m0b.benchmark=true`，移除之前测试离屏增强的 `-Dray.m0b.enhance` 参数。A 轮使用默认分辨率。B 轮加 `-Dray.m0b.worldScale=50`，将世界宽高各缩到 50%，再以 Vulkan 双线性滤波放大。2556×1179 的横屏窗口应在 `[M0b World Scale]` 记录中显示 `source=1278x589 output=2556x1179`，2D GUI 使用完整窗口像素。
+
+每轮从同一热状态开始，使用同一存档、路线、帧率限制和垂直同步设置。进世界后保持横屏和前台，按同一路线移动或转动视角，避免闲置限帧。测量先预热 15 秒，再采集 960 帧。两条 `[M0b Benchmark]` 汇总分别记录呈现调用间隔（`n=960`）和含 GUI、放大及交换链 blit 的 Vulkan GPU 时间（`n=240`）。从「文件 → 我的 iPhone → Amethyst → Logs」导出两份 `.log`，并记录测量期间的热状态。
+
 ## MSL 4.1 真机对照
 
 用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)
