@@ -62,9 +62,15 @@ gradle -p metal4/fabric check build
 
 `baseline` 观察附件和后台排空。`pipeline` 和 `wait` 额外复制 OIT 前的世界深度和 3D HUD 前的世界颜色，分别用 GPU 事件等待和 CPU 等生产方完成两种方式交给 Metal 4。游戏由原 Vulkan 交换链呈现。采集日志记录实际格式、投影、颜色校验值、深度样本和槽位回收。测试时保留 `Documents/Logs` 中各模式的 `.log`，并附固定景物的截图。以同场景、同分辨率和相同 Metal HUD 状态在前台运行 `baseline` 与 `pipeline`，用 Metal trace 对照 GPU P95，日志中的 Metal-only P95 用于定位消费阶段。
 
+仅用 iPhone 测试时，两轮都加 `-Dray.m0b.benchmark=true`。沿用同一存档与视角，保持前台，不切菜单、不转屏，等待预热 15 秒和接下来的 960 帧，然后导出 `.log`。`[M0b Benchmark]` 记录两次呈现调用返回之间的间隔，以及 Vulkan 渲染到交换链 blit 的 GPU 时间。每四帧写一对 GPU 时间戳，查询失败时仍记录呈现调用间隔。独立 Metal 采样继续使用 `Metal-only GPU sample` 指标。完整的 Vulkan→Metal 跨队列交接需单独测量。
+
+直接测交接时安装同一构建的 IPA 和 JAR，使用 `-Dray.m0b=pipeline -Dray.m0b.measureHandoff=true`。进入世界后保持前台约 30 秒。预热 240 帧后，每四帧记录一次 Vulkan 色图拷贝后的时间戳，以及 Metal 队列等到就绪后、计算读回前后的两个时间戳。`[M0b Handoff]` 在 120 对有效数据后报告两项 P95。此测量从 Vulkan 颜色拷贝完成开始，完整的配对开销另用 `baseline` 和 `pipeline` 对照。
+
 单独验证槽位竞争时，在 `pipeline` 外同时加 `-Dray.m0b.verifyReuse=true`。进入世界后保持前台与屏幕方向稳定，等至少 240 次读回完成。诊断会短暂延迟一帧 Metal 读取。日志先记录后继帧的深度写入等待槽位释放，随后在该帧完成 Metal 读回时记录 `Reuse verification PASS`。测速时去掉这个参数。
 
 在 `pipeline` 下测试快速切换、锁屏、加载中切换和旋转。复核 Vulkan 队列已调度、原 present 和离屏采集均已完成，返回后能继续渲染、存档和触控。M1 的独占 Metal 呈现、后续 Native MRT、轻量阴影与 Iris `final` 使用各自的验收场景。
+
+2026-12-05，iPhone 16（A18，iOS 27.3 build `24C5049f`）在 `89b064ed` 上通过真实帧交接、双槽 GPU 等待和后台排空复测。`100509Z`（`pipeline`）与 `100908Z`（`baseline`）在用户记录的 Normal 热状态下各采集 960 帧，均在待机限帧前结束。Vulkan 渲染至交换链 blit 的 P95 为 14.124 与 13.574 ms，Metal HUD 显示间隔 P95 均为 16.65 ms。完整跨队列交接耗时待测。后续在 M0b 接入轻量阴影和普通时域 2×，并在热机下比较原生 D32 与 D32S8 转换路径。
 
 ## MSL 4.1 真机对照
 

@@ -26,6 +26,35 @@ constexpr int64_t reuseHoldNs = reuseHoldMs * NSEC_PER_MSEC;
 constexpr int64_t reuseObserveNs = 8 * NSEC_PER_MSEC;
 constexpr unsigned sampleGrid = 8;
 constexpr unsigned sampleCount = sampleGrid * sampleGrid;
+constexpr uint64_t handoffWarmupFrames = 240;
+constexpr size_t handoffSampleCount = 120;
+constexpr uint64_t handoffCadence = 4;
+
+struct HandoffSample {
+    uint64_t clockBefore = 0;
+    uint64_t clockAfter = 0;
+    uint64_t metalBegin = 0;
+    uint64_t metalEnd = 0;
+    bool completed = false;
+};
+
+struct HandoffTiming {
+    VkQueryPool queryPool = VK_NULL_HANDLE;
+    PFN_vkCreateQueryPool create = nullptr;
+    PFN_vkDestroyQueryPool destroy = nullptr;
+    PFN_vkCmdResetQueryPool reset = nullptr;
+    PFN_vkCmdWriteTimestamp write = nullptr;
+    PFN_vkGetQueryPoolResults results = nullptr;
+    id<MTL4CounterHeap> metalCounters;
+    uint64_t frequency = 0;
+    std::array<HandoffSample, handoffSampleCount> samples;
+    std::array<double, handoffSampleCount> queueMs;
+    std::array<double, handoffSampleCount> readDoneMs;
+    size_t recorded = 0;
+    size_t resolved = 0;
+    size_t valid = 0;
+    bool reported = false;
+};
 
 struct Image {
     VkImage handle = VK_NULL_HANDLE;
@@ -39,6 +68,7 @@ struct Frame {
     uint64_t readyValue = 0;
     uint64_t producerValue = 0;
     uint64_t waitedRelease = 0;
+    size_t handoffSample = 0;
     bool aborted = false;
     bool recordingDiscarded = false;
     bool consumerQueued = false;
@@ -87,7 +117,9 @@ struct ReuseTest {
 };
 
 struct Pool {
+    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    PFN_vkGetDeviceProcAddr deviceProcAddr = nullptr;
     Driver driver;
     uint64_t generation = 0;
     uint32_t mode = 0;
@@ -110,12 +142,15 @@ struct Pool {
     bool uncertain = false;
     bool verifyReuse = false;
     std::shared_ptr<ReuseTest> reuseTest;
+    std::unique_ptr<HandoffTiming> handoff;
 
     ~Pool() {
         clearResources();
     }
 
     void clearResources() {
+        if (handoff && handoff->queryPool) handoff->destroy(device, handoff->queryPool, nullptr);
+        handoff.reset();
         for (Slot &slot : slots) {
             if (slot.ready) driver.destroySemaphore(device, slot.ready, nullptr);
             if (slot.released) driver.destroySemaphore(device, slot.released, nullptr);
@@ -173,6 +208,86 @@ bool loadDriver(Pool &target, PFN_vkGetDeviceProcAddr getProc) {
     LOAD(exportMetalObjects, vkExportMetalObjectsEXT)
 #undef LOAD
     return true;
+}
+
+bool initializeHandoffTiming(Pool &target, PFN_vkGetPhysicalDeviceProperties getProperties) {
+    target.handoff = std::make_unique<HandoffTiming>();
+    HandoffTiming &timing = *target.handoff;
+    VkPhysicalDeviceProperties properties{};
+    getProperties(target.physicalDevice, &properties);
+    timing.frequency = [target.metal queryTimestampFrequency];
+    if (!timing.frequency || std::abs(properties.limits.timestampPeriod * (double)timing.frequency - 1e9) > 1e6 ||
+            [target.metal sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] != sizeof(MTL4TimestampHeapEntry)) {
+        fprintf(stderr, "[M0b Handoff] Timestamp units unavailable (Vulkan %.6g ns/tick, Metal %llu ticks/s)\n",
+                properties.limits.timestampPeriod, (unsigned long long)timing.frequency);
+        return false;
+    }
+#define LOAD_TIMING(field, name) \
+    timing.field = reinterpret_cast<PFN_##name>(target.deviceProcAddr(target.device, #name)); \
+    if (!timing.field) return false;
+    LOAD_TIMING(create, vkCreateQueryPool)
+    LOAD_TIMING(destroy, vkDestroyQueryPool)
+    LOAD_TIMING(reset, vkCmdResetQueryPool)
+    LOAD_TIMING(write, vkCmdWriteTimestamp)
+    LOAD_TIMING(results, vkGetQueryPoolResults)
+#undef LOAD_TIMING
+    MTL4CounterHeapDescriptor *descriptor = [MTL4CounterHeapDescriptor new];
+    descriptor.type = MTL4CounterHeapTypeTimestamp;
+    descriptor.count = 2 * handoffSampleCount;
+    NSError *error = nil;
+    timing.metalCounters = [target.metal newCounterHeapWithDescriptor:descriptor error:&error];
+    if (!timing.metalCounters) return false;
+    VkQueryPoolCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    createInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    createInfo.queryCount = handoffSampleCount;
+    VkQueryPool queries = VK_NULL_HANDLE;
+    if (timing.create(target.device, &createInfo, nullptr, &queries) != VK_SUCCESS) return false;
+    timing.queryPool = queries;
+    fprintf(stderr, "[M0b Handoff] Recording %zu frames (every %llu frames) at %llu ticks/s\n",
+            handoffSampleCount, (unsigned long long)handoffCadence, (unsigned long long)timing.frequency);
+    return true;
+}
+
+uint64_t sampleGpuClock(id<MTLDevice> device) {
+    MTLTimestamp cpu = 0;
+    MTLTimestamp gpu = 0;
+    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    return gpu;
+}
+
+void collectHandoffTiming(Pool &target) {
+    if (!target.handoff || target.handoff->reported) return;
+    HandoffTiming &timing = *target.handoff;
+    while (timing.resolved < timing.recorded) {
+        HandoffSample &sample = timing.samples[timing.resolved];
+        if (!sample.completed) break;
+        uint64_t producer = 0;
+        if (sample.metalEnd) {
+            VkResult result = timing.results(target.device, timing.queryPool, (uint32_t)timing.resolved,
+                1, sizeof(producer), &producer, sizeof(producer), VK_QUERY_RESULT_64_BIT);
+            if (result == VK_NOT_READY) break;
+            if (result != VK_SUCCESS) producer = 0;
+        }
+        ++timing.resolved;
+        if (!producer || !sample.clockBefore || producer < sample.clockBefore || sample.metalBegin < producer ||
+                sample.metalEnd < sample.metalBegin || sample.clockAfter < sample.metalEnd) continue;
+        const double msPerTick = 1000.0 / timing.frequency;
+        timing.queueMs[timing.valid] = (sample.metalBegin - producer) * msPerTick;
+        timing.readDoneMs[timing.valid] = (sample.metalEnd - producer) * msPerTick;
+        ++timing.valid;
+    }
+    if (timing.resolved != handoffSampleCount) return;
+    timing.reported = true;
+    if (timing.valid != handoffSampleCount) {
+        fprintf(stderr, "[M0b Handoff] Incomplete GPU timing: valid=%zu expected=%zu\n", timing.valid, handoffSampleCount);
+        return;
+    }
+    std::sort(timing.queueMs.begin(), timing.queueMs.end());
+    std::sort(timing.readDoneMs.begin(), timing.readDoneMs.end());
+    constexpr size_t p95 = (handoffSampleCount * 95 + 99) / 100 - 1;
+    fprintf(stderr, "[M0b Handoff] Color copy complete to Metal GPU marker P95=%.3f ms; to read complete P95=%.3f ms n=%zu\n",
+            timing.queueMs[p95], timing.readDoneMs[p95], timing.valid);
 }
 
 void exportMetal(Pool &target, void *objectInfo) {
@@ -474,13 +589,22 @@ void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const 
     });
 }
 
-void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error, double gpuMs) {
+void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error, double gpuMs,
+                    MTL4TimestampHeapEntry metalBegin, MTL4TimestampHeapEntry metalEnd, uint64_t clockAfter) {
     std::lock_guard lock(poolMutex);
     if (!pool) return;
     for (Slot &slot : pool->slots) {
         Frame *frame = findFrame(slot, ticket);
         if (!frame) continue;
         frame->consumerComplete = true;
+        if (frame->handoffSample) {
+            HandoffSample &sample = pool->handoff->samples[frame->handoffSample - 1];
+            sample.metalBegin = metalBegin.timestamp;
+            sample.metalEnd = metalEnd.timestamp;
+            sample.clockAfter = clockAfter;
+            sample.completed = true;
+        }
+        collectHandoffTiming(*pool);
         if (error) {
             pool->disabled = true;
             fprintf(stderr, "[M0b] Metal frame %llu failed: %s\n", (unsigned long long)ticket,
@@ -571,6 +695,9 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     [arguments setTexture:slot.depth.texture.gpuResourceID atIndex:1];
     [commands beginCommandBufferWithAllocator:allocator];
     [commands useResidencySet:residency];
+    id<MTL4CounterHeap> counters = frame.handoffSample ? target.handoff->metalCounters : nil;
+    const NSUInteger counterBase = counters ? 2 * (frame.handoffSample - 1) : 0;
+    if (counters) [commands writeTimestampIntoHeap:counters atIndex:counterBase];
     id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
     if (!encoder) {
         [commands endCommandBuffer];
@@ -580,19 +707,27 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     [encoder setArgumentTable:arguments];
     [encoder dispatchThreads:MTLSizeMake(sampleGrid, sampleGrid, 1) threadsPerThreadgroup:MTLSizeMake(sampleGrid, sampleGrid, 1)];
     [encoder endEncoding];
+    if (counters) [commands writeTimestampIntoHeap:counters atIndex:counterBase + 1];
     [commands endCommandBuffer];
 
     const uint64_t ticket = frame.id;
     NSArray *inFlight = @[target.queue, target.pipeline, commands, allocator, arguments, residency,
                           slot.color.texture, slot.depth.texture, slot.readyEvent, slot.releaseEvent, readback];
     MTL4CommitOptions *options = [MTL4CommitOptions new];
+    id<MTLDevice> clockDevice = counters ? target.metal : nil;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         NSError *completionError = feedback.error;
         const double gpuMs = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000;
         // Dispatch avoids taking poolMutex from inside the Metal commit call.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
             (void)inFlight.count;
-            recordFeedback(ticket, readback, completionError, gpuMs);
+            MTL4TimestampHeapEntry entries[2]{};
+            const uint64_t clockAfter = clockDevice && !completionError ? sampleGpuClock(clockDevice) : 0;
+            if (clockAfter) {
+                NSData *resolved = [counters resolveCounterRange:NSMakeRange(counterBase, 2)];
+                if (resolved.length == sizeof(entries)) std::memcpy(entries, resolved.bytes, sizeof(entries));
+            }
+            recordFeedback(ticket, readback, completionError, gpuMs, entries[0], entries[1], clockAfter);
         });
     }];
     const id<MTL4CommandBuffer> batch[] = {commands};
@@ -629,6 +764,9 @@ void observeSignal(Pool &target, const VkSubmitInfo2 &submit, const VkSemaphoreS
         if (signal.value == frame.readyValue && !frame.aborted && !frame.consumerQueued) {
             if (!allowMetal || target.disabled || !submitConsumer(target, slot, frame)) {
                 frame.aborted = true;
+                if (frame.handoffSample) {
+                    target.handoff->samples[frame.handoffSample - 1].completed = true;
+                }
                 ++target.abandoned;
                 if (allowMetal) target.disabled = true;
                 fprintf(stderr, "[M0b] Frame %llu kept as Vulkan-only work\n", (unsigned long long)frame.id);
@@ -662,7 +800,9 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
         if (!pool) {
             pool = new (std::nothrow) Pool{};
             if (!pool) return false;
+            pool->physicalDevice = physicalDevice;
             pool->device = device;
+            pool->deviceProcAddr = getDeviceProcAddr;
             pool->generation = generation;
             pool->mode = mode;
             pool->width = width;
@@ -722,7 +862,33 @@ void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
         if (!frame->aborted) ++pool->abandoned;
         frame->aborted = true;
         frame->recordingDiscarded |= recordingDiscarded;
+        if (frame->handoffSample) pool->handoff->samples[frame->handoffSample - 1].completed = true;
         return;
+    }
+}
+
+void RAYM0bFrameMarkHandoff(uint64_t ticket, VkCommandBuffer commands, uint64_t generation,
+                           PFN_vkGetPhysicalDeviceProperties getProperties) {
+    @autoreleasepool {
+        std::lock_guard lock(poolMutex);
+        if (!pool || pool->generation != generation || pool->disabled || pool->completed < handoffWarmupFrames ||
+                pool->verifyReuse || ticket % handoffCadence != 0 || !commands || !getProperties) return;
+        if (!pool->handoff && !initializeHandoffTiming(*pool, getProperties)) {
+            fprintf(stderr, "[M0b Handoff] GPU timestamps unavailable\n");
+            return;
+        }
+        HandoffTiming &timing = *pool->handoff;
+        if (!timing.queryPool || timing.recorded == handoffSampleCount) return;
+        for (Slot &slot : pool->slots) {
+            Frame &frame = slot.current;
+            if (frame.id != ticket || frame.aborted || frame.handoffSample) continue;
+            const uint32_t query = (uint32_t)timing.recorded;
+            timing.samples[query].clockBefore = sampleGpuClock(pool->metal);
+            timing.reset(commands, timing.queryPool, query, 1);
+            timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
+            frame.handoffSample = ++timing.recorded;
+            return;
+        }
     }
 }
 

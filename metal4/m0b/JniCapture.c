@@ -7,6 +7,7 @@
 
 static bool (*beginCapture)(int, int, int, int, uint64_t[9]);
 static void (*abortCapture)(uint64_t, bool);
+static void (*markHandoff)(uint64_t, uintptr_t);
 
 JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeOpen(JNIEnv *env, jclass cls, jstring path) {
     (void)cls;
@@ -25,6 +26,7 @@ JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeOpen(JNIEnv *
         dlclose(shim);
         return JNI_FALSE;
     }
+    markHandoff = dlsym(shim, "RAYVulkanM0bMarkHandoff");
     return JNI_TRUE;
 }
 
@@ -50,4 +52,13 @@ JNIEXPORT void JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeAbort(JNIEnv *env
     (void)env;
     (void)cls;
     if (abortCapture) abortCapture((uint64_t)id, recordingDiscarded == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeMarkHandoff(JNIEnv *env, jclass cls, jlong id,
+        jlong commandBuffer) {
+    (void)env;
+    (void)cls;
+    if (!markHandoff) return JNI_FALSE;
+    markHandoff((uint64_t)id, (uintptr_t)commandBuffer);
+    return JNI_TRUE;
 }

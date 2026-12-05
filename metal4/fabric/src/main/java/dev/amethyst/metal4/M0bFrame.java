@@ -32,6 +32,8 @@ public final class M0bFrame {
     private static Method noPackWanted;
     private static Method drawingPack;
     private static boolean enabled;
+    private static boolean measureHandoff = MODE.equals("pipeline") && Boolean.getBoolean("ray.m0b.measureHandoff")
+        && !Boolean.getBoolean("ray.m0b.verifyReuse");
     private static boolean eligible;
     private static boolean reachedDepth;
     private static boolean loggedMissingDepth;
@@ -164,6 +166,7 @@ public final class M0bFrame {
                 copyImage(commands, stack, capture.color().vkImage(), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT,
                     capture.width(), capture.height());
             }
+            if (measureHandoff) markHandoff(ticket, commands);
             checkEnd(commands);
         } catch (RuntimeException | LinkageError error) {
             nativeAbort(ticket.id(), false);
@@ -231,6 +234,7 @@ public final class M0bFrame {
     }
 
     private static void logCapture(VulkanGpuTexture color, VulkanGpuTexture depth, int width, int height) {
+        M0bTiming.recordWorldCapture();
         if (!loggedAttachments) {
             LOGGER.info("[M0b] World attachments mode={} color={} solidDepth={} size={}x{}",
                 MODE, color.getFormat(), depth.getFormat(), width, height);
@@ -255,7 +259,18 @@ public final class M0bFrame {
         LOGGER.warn("[M0b] World capture disabled", error);
     }
 
+    private static void markHandoff(Ticket ticket, VkCommandBuffer commands) {
+        try {
+            if (nativeMarkHandoff(ticket.id(), commands.address())) return;
+        } catch (UnsatisfiedLinkError ignored) {
+            // Earlier launcher builds only expose the capture JNI methods.
+        }
+        measureHandoff = false;
+        LOGGER.warn("[M0b Handoff] GPU timestamps require a launcher build with handoff measurement support");
+    }
+
     private static native boolean nativeOpen(String shimPath);
     private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
     private static native void nativeAbort(long id, boolean recordingDiscarded);
+    private static native boolean nativeMarkHandoff(long id, long commandBuffer);
 }

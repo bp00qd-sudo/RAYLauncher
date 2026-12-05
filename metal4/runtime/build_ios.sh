@@ -222,7 +222,7 @@ verify_library libRAYVulkan.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr \
     vkCreateInstance vkDestroyInstance vkCreateDevice vkDestroyDevice \
     vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
     vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle RAYVulkanInitialize RAYVulkanSetActive RAYVulkanEnterBackground \
-    RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort \
+    RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort RAYVulkanM0bMarkHandoff \
     Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive Java_net_kdt_pojavlaunch_SceneGate_awaitForeground
 verify_library libSDL3.dylib SDL_Vulkan_CreateSurface SDL_GetWindowProperties RAYSDL_AttachView
 verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options_set_include_callbacks

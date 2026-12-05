@@ -46,11 +46,13 @@ NATIVE_SYMBOLS = {
         "vkCreateInstance", "vkDestroyInstance", "vkCreateDevice", "vkDestroyDevice",
         "vkQueueWaitIdle", "vkDeviceWaitIdle", "RAYVulkanInitialize", "RAYVulkanSetActive", "RAYVulkanEnterBackground",
         "RAYVulkanWillResignActive", "RAYVulkanConfigureM0b", "RAYVulkanM0bBegin", "RAYVulkanM0bAbort",
+        "RAYVulkanM0bMarkHandoff",
         "Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive", "Java_net_kdt_pojavlaunch_SceneGate_awaitForeground",
     ),
     "libamethyst_metal4.dylib": (
         "Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor", "Java_dev_amethyst_metal4_M0bFrame_nativeOpen",
         "Java_dev_amethyst_metal4_M0bFrame_nativeBegin", "Java_dev_amethyst_metal4_M0bFrame_nativeAbort",
+        "Java_dev_amethyst_metal4_M0bFrame_nativeMarkHandoff",
     ),
 }
 

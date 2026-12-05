@@ -27,6 +27,10 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevic
     return false;
 }
 void RAYM0bFrameAbort(uint64_t id, bool discarded) { (void)id; (void)discarded; }
+void RAYM0bFrameMarkHandoff(uint64_t id, VkCommandBuffer commands, uint64_t generation,
+                           PFN_vkGetPhysicalDeviceProperties getProperties) {
+    (void)id; (void)commands; (void)generation; (void)getProperties;
+}
 void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result, bool metal,
                               uint64_t generation) {
     (void)count; (void)submits; (void)result; (void)metal; (void)generation;
