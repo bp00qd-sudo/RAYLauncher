@@ -301,8 +301,13 @@ createLibraryInfo(libItem);
 
         preProcessLibraries(info.libraries);
         for (DependentLibrary libItem : info.libraries) {
-            // The 26.3 manifests use classified artifacts for desktop native libraries.
-            if (libItem._skip || (minecraft26 && libItem.name.split(":", -1).length > 3)) continue;
+            if (libItem._skip) continue;
+            if (minecraft26 && (libItem.name.split(":", -1).length > 3 ||
+                    libItem.name.startsWith("net.java.dev.jna:jna:") ||
+                    libItem.name.startsWith("net.java.dev.jna:jna-platform:"))) {
+                // The 26.3 desktop natives and downloaded JNA are superseded by the bundled iOS runtime.
+                continue;
+            }
             String fullPath = Tools.DIR_HOME_LIBRARY + "/" + artifactToPath(libItem);
             if (!libDir.contains(fullPath)) {
                 libDir.add(fullPath);

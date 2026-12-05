@@ -25,6 +25,8 @@ class Artifact:
 
 JAVA_RUNTIME = "25.0.5.0.3-internal-adhoc.runner.openjdk-25"
 JAVA_RUNTIME_TARBALL = "jre25-ios-arm64-20261030-release.tar.xz"
+JNA_VERSION = "5.17.0"
+JNA_NATIVE_VERSION = "7.0.4"
 
 ARTIFACTS = {
     "minecraft-manifest": Artifact(
@@ -100,17 +102,30 @@ SOURCES = {
     "vitrail": ("https://github.com/avpbynf/vitrail-shaders", "7a3cdcbe1dfd7e04fb2b3021ee8352d341e7647e"),
     "moltenvk": ("https://github.com/KhronosGroup/MoltenVK", "db66022459ffb663aa2b50f6b018bc2e124f5edf"),
     "lwjgl": ("https://github.com/LWJGL/lwjgl3", "30fac9b95f99cda97312232be25ba55297bf9951"),
+    "jna": ("https://github.com/java-native-access/jna", "695ae749e7bfd92f88324147c5d96b7129efec3e"),
     "sdl": ("https://github.com/libsdl-org/SDL", "147a8ee32dbf9ac02f3794964490687b6bbda1bc"),
 }
 
-LWJGL_MODULES = {
-    "lwjgl", "lwjgl-freetype", "lwjgl-jemalloc", "lwjgl-openal", "lwjgl-opengl", "lwjgl-sdl",
-    "lwjgl-shaderc", "lwjgl-spvc", "lwjgl-stb", "lwjgl-vma", "lwjgl-vulkan",
+RUNTIME_JAVA_MODULES = {
+    "org.lwjgl": {
+        "lwjgl": "3.4.3",
+        "lwjgl-freetype": "3.4.3-mojang-2.15.0",
+        "lwjgl-jemalloc": "3.4.3",
+        "lwjgl-openal": "3.4.3",
+        "lwjgl-opengl": "3.4.3",
+        "lwjgl-sdl": "3.4.3",
+        "lwjgl-shaderc": "3.4.3",
+        "lwjgl-spvc": "3.4.3",
+        "lwjgl-stb": "3.4.3",
+        "lwjgl-vma": "3.4.3",
+        "lwjgl-vulkan": "3.4.3",
+    },
+    "net.java.dev.jna": {"jna": JNA_VERSION, "jna-platform": JNA_VERSION},
 }
 PACKAGED_NATIVE = {
     "liblwjgl.dylib", "liblwjgl_opengl.dylib", "liblwjgl_stb.dylib", "liblwjgl_vma.dylib",
     "libSDL3.dylib", "libopenal.dylib", "libfreetype.dylib", "libshaderc.dylib",
-    "libspirv-cross.dylib", "libMoltenVK.dylib",
+    "libspirv-cross.dylib", "libMoltenVK.dylib", "libjnidispatch.dylib",
 }
 
 
@@ -152,34 +167,34 @@ def download(path, artifact):
                 temporary_path.unlink(missing_ok=True)
 
 
-def lwjgl_artifacts(manifest_path):
+def runtime_java_artifacts(manifest_path):
     verify(manifest_path, ARTIFACTS["minecraft-manifest"])
     manifest = json.loads(manifest_path.read_bytes())
     libraries = {}
     for library in manifest["libraries"]:
         coordinates = library["name"].split(":")
-        if len(coordinates) != 3 or coordinates[0] != "org.lwjgl":
+        if len(coordinates) != 3 or coordinates[0] not in RUNTIME_JAVA_MODULES:
             continue
-        _, module, version = coordinates
-        expected = "3.4.3-mojang-2.15.0" if module == "lwjgl-freetype" else "3.4.3"
-        if module not in LWJGL_MODULES or version != expected or module in libraries:
-            raise ValueError(f"Unexpected Minecraft 26.3 LWJGL dependency {library['name']}")
+        group, module, version = coordinates
+        if RUNTIME_JAVA_MODULES[group].get(module) != version or module in libraries:
+            raise ValueError(f"Unexpected Minecraft 26.3 runtime dependency {library['name']}")
         artifact = library["downloads"]["artifact"]
         filename = f"{module}-{version}.jar"
         libraries[module] = Artifact(version, filename, artifact["url"], "sha1", artifact["sha1"])
-    if libraries.keys() != LWJGL_MODULES:
-        raise ValueError(f"Missing Minecraft 26.3 LWJGL modules: {LWJGL_MODULES - libraries.keys()}")
+    expected_modules = {module for group in RUNTIME_JAVA_MODULES.values() for module in group}
+    if libraries.keys() != expected_modules:
+        raise ValueError(f"Missing Minecraft 26.3 runtime modules: {expected_modules - libraries.keys()}")
     return libraries
 
 
 def stage_runtime(dist, cache):
     java_dir = dist / "java"
     java_dir.mkdir(parents=True, exist_ok=True)
-    libraries = lwjgl_artifacts(cache / ARTIFACTS["minecraft-manifest"].filename)
+    libraries = runtime_java_artifacts(cache / ARTIFACTS["minecraft-manifest"].filename)
     if {p.name for p in java_dir.glob("*.jar")} - {artifact.filename for artifact in libraries.values()}:
         raise ValueError(f"Unexpected JARs in {java_dir}")
     if check_artifacts(libraries, java_dir, download):
-        raise ValueError("Minecraft 26.3 LWJGL staging failed")
+        raise ValueError("Minecraft 26.3 Java library staging failed")
 
     native_dir = dist / "native"
     native = {entry.name: file_digest(entry) for entry in sorted(native_dir.glob("*.dylib"))}
@@ -204,6 +219,8 @@ def stage_runtime(dist, cache):
         "minecraft": "26.3",
         "javaRuntime": JAVA_RUNTIME,
         "lwjgl": "3.4.3",
+        "jna": JNA_VERSION,
+        "jnaNative": JNA_NATIVE_VERSION,
         "java": {jar.name: file_digest(jar) for jar in sorted(java_dir.glob("*.jar"))},
         "native": native,
     }
@@ -253,6 +270,8 @@ def main():
             "artifacts": {name: asdict(artifact) for name, artifact in selected.items()},
             "source_commits": {name: {"repo": repo, "commit": commit} for name, (repo, commit) in SOURCES.items()},
             "lwjgl_version": "3.4.3",
+            "jna_version": JNA_VERSION,
+            "jna_native_version": JNA_NATIVE_VERSION,
             "xcode_version": "26.2",
             "ios_sdk_version": "26.2",
         }, indent=2))

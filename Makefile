@@ -360,6 +360,7 @@ payload: native dep_mg java jre assets
 		mkdir -p "$$APP/libs/minecraft26" "$$APP/Frameworks/minecraft26" "$$APP/minecraft26-licenses"; \
 		cp "$(MINECRAFT26_DIST_DIR)"/java/*.jar "$(MINECRAFT26_DIST_DIR)/runtime.json" "$$APP/libs/minecraft26/" || exit 1; \
 		cp "$(MINECRAFT26_DIST_DIR)"/native/*.dylib "$$APP/Frameworks/minecraft26/" || exit 1; \
+		cp "$(MINECRAFT26_DIST_DIR)/raylauncher-minecraft26-agent.jar" "$$APP/" || exit 1; \
 		cp -R "$(MINECRAFT26_DIST_DIR)/native/licenses/." "$$APP/minecraft26-licenses/" || exit 1; \
 	fi
 	cp -R $(SOURCEDIR)/JavaApp/libs/caciocavallo/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo || exit 1

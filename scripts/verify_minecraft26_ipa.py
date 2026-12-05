@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
-from m0a_baseline import JAVA_RUNTIME, PACKAGED_NATIVE, file_digest
+from m0a_baseline import JAVA_RUNTIME, JNA_NATIVE_VERSION, JNA_VERSION, PACKAGED_NATIVE, file_digest
 
 
 NATIVE_SYMBOLS = {
@@ -29,6 +29,10 @@ NATIVE_SYMBOLS = {
     "libSDL3.dylib": ("SDL_Vulkan_CreateSurface", "SDL_GetWindowProperties", "RAYSDL_AttachView"),
     "libopenal.dylib": ("alcOpenDevice",),
     "libfreetype.dylib": ("FT_Init_FreeType",),
+    "libjnidispatch.dylib": (
+        "JNI_OnLoad", "Java_com_sun_jna_Native_getNativeVersion",
+        "Java_com_sun_jna_Native_getAPIChecksum", "Java_com_sun_jna_Native_initIDs",
+    ),
     "libshaderc.dylib": ("shaderc_compile_into_spv", "shaderc_compile_options_set_include_callbacks"),
     "libspirv-cross.dylib": ("spvc_context_create", "spvc_compiler_compile"),
     "libMoltenVK.dylib": ("vkGetInstanceProcAddr", "vkExportMetalObjectsEXT"),
@@ -96,7 +100,11 @@ def verify_dylib(path, bundle_dir=""):
     require(required <= symbols, f"{path.name}: missing symbols {sorted(required - symbols)}")
     install_name = tool("xcrun", "otool", "-D", path).splitlines()[1].strip()
     require(install_name == f"@rpath/{path.name}", f"{path.name}: unexpected install name {install_name}")
-    dependencies = [line.strip().split(" (", 1)[0] for line in tool("xcrun", "otool", "-L", path).splitlines()[2:]]
+    load_commands = tool("xcrun", "otool", "-L", path).splitlines()
+    if path.name == "libjnidispatch.dylib":
+        require(f"current version {JNA_NATIVE_VERSION})" in load_commands[1],
+                f"{path.name}: expected JNA native ABI {JNA_NATIVE_VERSION}")
+    dependencies = [line.strip().split(" (", 1)[0] for line in load_commands[2:]]
     for dependency in dependencies:
         if dependency.startswith(("/usr/lib/", "/System/Library/")):
             continue
@@ -123,11 +131,21 @@ def verify_ipa(ipa, runtime):
     require(ipa.read(f"{java_dir}runtime.json") == expected_manifest, "Packaged runtime manifest differs from staging")
     manifest = json.loads(expected_manifest)
     require(manifest["schema"] == 1 and manifest["minecraft"] == "26.3" and manifest["lwjgl"] == "3.4.3"
-            and manifest["javaRuntime"] == JAVA_RUNTIME, "Expected the pinned Minecraft 26.3 runtime")
+            and manifest["javaRuntime"] == JAVA_RUNTIME and manifest["jna"] == JNA_VERSION
+            and manifest["jnaNative"] == JNA_NATIVE_VERSION, "Expected the pinned Minecraft 26.3 runtime")
     packaged_jars = {name.removeprefix(java_dir) for name in names if name.startswith(java_dir) and name.endswith(".jar")}
     require(packaged_jars == manifest["java"].keys(), "Unexpected packaged Java modules")
     for name, digest in manifest["java"].items():
         require(digest_member(ipa, f"{java_dir}{name}") == digest, f"{name}: archive digest mismatch")
+    for module in ("jna", "jna-platform"):
+        name = f"{module}-{JNA_VERSION}.jar"
+        require(name in packaged_jars, f"{name}: missing runtime module")
+        with ZipFile(BytesIO(ipa.read(f"{java_dir}{name}"))) as jar:
+            require(f"Bundle-Version: {JNA_VERSION}" in jar.read("META-INF/MANIFEST.MF").decode().splitlines(),
+                    f"{name}: Java library version mismatch")
+    agent = "raylauncher-minecraft26-agent.jar"
+    agent_digest = digest_member(ipa, f"{app}{agent}")
+    require(agent_digest == file_digest(runtime / agent), "Packaged Minecraft 26.3 agent differs from staging")
     packaged_native = {name.removeprefix(native_dir) for name in names if name.startswith(native_dir) and name.endswith(".dylib")}
     require(packaged_native == manifest["native"].keys() == PACKAGED_NATIVE, "Unexpected Minecraft 26.3 native libraries")
     require(any(name.startswith(f"{app}minecraft26-licenses/") and not name.endswith("/") for name in names),
@@ -171,6 +189,9 @@ def verify_ipa(ipa, runtime):
         "executable": executable_build,
         "packagingEntitlements": entitlements,
         "javaRuntime": JAVA_RUNTIME,
+        "jna": JNA_VERSION,
+        "jnaNative": JNA_NATIVE_VERSION,
+        "agentSha256": agent_digest,
         "java": manifest["java"],
         "native": native_evidence,
     }

@@ -118,10 +118,13 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     NSString *java26Path = [librariesPath stringByAppendingPathComponent:@"minecraft26"];
     NSString *frameworksPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
     NSString *native26Path = [frameworksPath stringByAppendingPathComponent:@"minecraft26"];
+    NSString *agent26Path = [bundlePath stringByAppendingPathComponent:@"raylauncher-minecraft26-agent.jar"];
     if (minecraft26) {
         if (@available(iOS 26.0, *)) {
             if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
-                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]]) {
+                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]] ||
+                ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libjnidispatch.dylib"]] ||
+                ![fm fileExistsAtPath:agent26Path]) {
                 UIKit_returnToSplitView();
                 showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires the RAYLauncher iOS runtime build.");
                 return 1;
@@ -332,7 +335,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%s", glLibName].UTF8String;
     }
 
-    margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/patchjna_agent.jar=", librariesPath].UTF8String;
+    NSString *compatibilityAgent = minecraft26 ? agent26Path : [librariesPath stringByAppendingPathComponent:@"patchjna_agent.jar"];
+    margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@", compatibilityAgent].UTF8String;
     if(getPrefBool(@"general.cosmetica")) {
         margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/arc_dns_injector.jar=23.95.137.176", librariesPath].UTF8String;
     }
@@ -436,6 +440,9 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         margv[++margc] = "-XX:+MirrorMappedCodeCache";
         margv[++margc] = "-XX:-UseCompressedClassPointers";
         margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@", nativePath].UTF8String;
+        margv[++margc] = [NSString stringWithFormat:@"-Djna.boot.library.path=%@", native26Path].UTF8String;
+        margv[++margc] = "-Djna.nosys=true";
+        margv[++margc] = "-Djna.noclasspath=true";
         margv[++margc] = "-Dorg.lwjgl.system.allocator=system";
         margv[++margc] = "-Dorg.lwjgl.vulkan.explicitInit=true";
         margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", native26Path].UTF8String;

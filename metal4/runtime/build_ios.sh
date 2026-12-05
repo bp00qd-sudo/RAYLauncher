@@ -75,12 +75,10 @@ stage_license() {
     cp "$2" "$stage_dir/licenses/$1"
 }
 
-build_lwjgl() {
-    fetch_source lwjgl https://github.com/LWJGL/lwjgl3.git "$LWJGL_COMMIT"
+build_libffi() {
     fetch_source libffi https://github.com/LWJGL-CI/libffi.git "$LIBFFI_COMMIT"
 
     local ffi="$source_dir/libffi"
-    local prefix="$build_dir/ffi-install"
     mkdir -p "$build_dir/ffi"
     (
         cd "$ffi"
@@ -92,7 +90,7 @@ build_lwjgl() {
         export CFLAGS="-target arm64-apple-ios$min_ios -isysroot $sdk -fPIC -O2"
         export LDFLAGS="-target arm64-apple-ios$min_ios -isysroot $sdk"
         "$ffi/configure" --build="$(sh "$ffi/config.guess")" --host=aarch64-apple-ios \
-            --prefix="$prefix" --libdir="$prefix/lib" --disable-shared --enable-static \
+            --prefix="$ffi_prefix" --libdir="$ffi_prefix/lib" --disable-shared --enable-static \
             --disable-docs --disable-multi-os-directory
         make -j"$jobs"
         make install
@@ -101,15 +99,50 @@ build_lwjgl() {
         printf 'libffi did not select Darwin static callback trampolines\n' >&2
         exit 1
     fi
+    stage_license libffi.txt "$ffi/LICENSE"
+}
 
+build_lwjgl() {
+    fetch_source lwjgl https://github.com/LWJGL/lwjgl3.git "$LWJGL_COMMIT"
     cmake_ios "$script_dir" "$build_dir/lwjgl" -DLWJGL_SOURCE_DIR="$source_dir/lwjgl" \
-        -DJDK25_HOME="$jdk" -DLIBFFI_PREFIX="$prefix"
+        -DJDK25_HOME="$jdk" -DLIBFFI_PREFIX="$ffi_prefix"
     cmake --build "$build_dir/lwjgl" --parallel "$jobs"
     for library in liblwjgl liblwjgl_opengl liblwjgl_stb liblwjgl_vma; do
         stage_dylib "$build_dir/lwjgl/$library.dylib" "$library.dylib"
     done
     stage_license LWJGL.txt "$source_dir/lwjgl/LICENSE.md"
-    stage_license libffi.txt "$ffi/LICENSE"
+}
+
+build_jna() {
+    fetch_source jna https://github.com/java-native-access/jna.git "$JNA_COMMIT"
+    local jna="$source_dir/jna" work="$build_dir/jna"
+    local major minor revision checksum version
+    major="$(sed -n 's/.*name="jni.major" value="\([0-9]*\)".*/\1/p' "$jna/common.xml")"
+    minor="$(sed -n 's/.*name="jni.minor" value="\([0-9]*\)".*/\1/p' "$jna/common.xml")"
+    revision="$(sed -n 's/.*name="jni.revision" value="\([0-9]*\)".*/\1/p' "$jna/common.xml")"
+    checksum="$(sed -n 's/.*name="jni.md5" value="\([0-9a-f]*\)".*/\1/p' "$jna/common.xml")"
+    version="$major.$minor.$revision"
+    if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$checksum" =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'Could not read the JNA native API version and checksum\n' >&2
+        exit 1
+    fi
+
+    mkdir -p "$work/headers" "$work/classes"
+    (
+        cd "$jna"
+        find src -name '*.java' -print > "$work/sources"
+        "$jdk/bin/javac" --release 8 -encoding UTF-8 -h "$work/headers" -d "$work/classes" "@$work/sources"
+    )
+    "$clang" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fPIC -fvisibility=hidden \
+        -D_REENTRANT -DNO_JAWT -DTARGET_RT_MAC_CFM=0 -DFFI_STATIC_BUILD \
+        "-DJNA_JNI_VERSION=\"$version\"" "-DCHECKSUM=\"$checksum\"" \
+        -I"$jdk/include" -I"$jdk/include/darwin" -I"$work/headers" -I"$ffi_prefix/include" \
+        -x objective-c "$jna/native/dispatch.c" "$jna/native/callback.c" \
+        -x none "$ffi_prefix/lib/libffi.a" -dynamiclib -framework Foundation \
+        -install_name @rpath/libjnidispatch.dylib -compatibility_version "$major.0.0" -current_version "$version" \
+        -o "$work/libjnidispatch.dylib"
+    stage_dylib "$work/libjnidispatch.dylib" libjnidispatch.dylib
+    stage_license JNA-Apache-2.0.txt "$jna/AL2.0"
 }
 
 build_moltenvk() {
@@ -148,7 +181,10 @@ verify_library() {
 }
 
 source "$script_dir/build_providers.sh"
+ffi_prefix="$build_dir/ffi-install"
+build_libffi
 build_lwjgl
+build_jna
 build_moltenvk
 build_providers
 verify_library liblwjgl.dylib JNI_OnLoad \
@@ -164,6 +200,8 @@ verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options
 verify_library libspirv-cross.dylib spvc_context_create spvc_compiler_compile
 verify_library libopenal.dylib alcOpenDevice
 verify_library libfreetype.dylib FT_Init_FreeType
+verify_library libjnidispatch.dylib JNI_OnLoad Java_com_sun_jna_Native_getNativeVersion \
+    Java_com_sun_jna_Native_getAPIChecksum Java_com_sun_jna_Native_initIDs
 
 mkdir -p "$out_dir"
 cp -R "$stage_dir/." "$out_dir/"

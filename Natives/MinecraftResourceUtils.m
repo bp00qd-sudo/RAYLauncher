@@ -73,14 +73,17 @@
     // Exclude some libraries
     for (NSMutableDictionary *library in json[@"libraries"]) {
         NSArray<NSString *> *coordinates = [library[@"name"] componentsSeparatedByString:@":"];
+        BOOL bundledJNA = minecraft26 && ([library[@"name"] hasPrefix:@"net.java.dev.jna:jna:"] ||
+                                          [library[@"name"] hasPrefix:@"net.java.dev.jna:jna-platform:"]);
         library[@"skip"] = @(
             // Exclude platform-dependant libraries
             library[@"downloads"][@"classifiers"] != nil ||
             library[@"natives"] != nil ||
             (minecraft26 && coordinates.count > 3) ||
-            // Exclude LWJGL libraries
-            [library[@"name"] hasPrefix:@"org.lwjgl"]
+            // Use the app's LWJGL and Minecraft 26.3 JNA libraries.
+            [library[@"name"] hasPrefix:@"org.lwjgl"] || bundledJNA
         );
+        if (bundledJNA) continue;
 
         NSString *versionStr = coordinates[2];
         NSArray<NSString *> *version = [versionStr componentsSeparatedByString:@"."];
