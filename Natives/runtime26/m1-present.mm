@@ -84,6 +84,7 @@ struct Presenter {
     id<MTLTexture> scaledColor = nil;
     Extent spatialExtent;
     uint64_t preparation = 0;
+    bool spatialPrepared = false;
     std::deque<Frame> pending;
     Statistics stats;
     uint64_t generation = 0;
@@ -190,9 +191,7 @@ void installDisplayLink(CAMetalLayer *layer, id<MTLDevice> device) {
     [state.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
-void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
-    NSError *error = nil;
-    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+id<MTL4FXSpatialScaler> makeSpatial(id<MTLDevice> device, id<MTL4Compiler> compiler, Extent extent) {
     MTLFXSpatialScalerDescriptor *descriptor = [MTLFXSpatialScalerDescriptor new];
     descriptor.inputWidth = extent.inputWidth;
     descriptor.inputHeight = extent.inputHeight;
@@ -201,11 +200,24 @@ void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
     descriptor.colorTextureFormat = spatialFormat;
     descriptor.outputTextureFormat = spatialFormat;
     descriptor.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
-    id<MTL4FXSpatialScaler> scaler = compiler ? [descriptor newSpatialScalerWithDevice:device compiler:compiler] : nil;
+    return [descriptor newSpatialScalerWithDevice:device compiler:compiler];
+}
+
+void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    Extent scalerExtent = extent;
+    id<MTL4FXSpatialScaler> scaler = compiler ? makeSpatial(device, compiler, extent) : nil;
+    if (compiler && !scaler &&
+            (extent.outputWidth != extent.inputWidth * 2 || extent.outputHeight != extent.inputHeight * 2)) {
+        scalerExtent.outputWidth = extent.inputWidth * 2;
+        scalerExtent.outputHeight = extent.inputHeight * 2;
+        scaler = makeSpatial(device, compiler, scalerExtent);
+    }
     id<MTLTexture> texture = nil;
     if (scaler) {
         MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:spatialFormat
-            width:extent.outputWidth height:extent.outputHeight mipmapped:NO];
+            width:scalerExtent.outputWidth height:scalerExtent.outputHeight mipmapped:NO];
         textureDescriptor.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
         textureDescriptor.storageMode = MTLStorageModePrivate;
         texture = [device newTextureWithDescriptor:textureDescriptor];
@@ -220,8 +232,10 @@ void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
     if (state.device != device || state.preparation != preparation) return;
     state.scaler = texture ? scaler : nil;
     state.scaledColor = texture;
-    fprintf(stderr, "[M1 Present] MetalFX spatial %s input=%ux%u output=%ux%u\n",
-        texture ? "ready" : "unavailable", extent.inputWidth, extent.inputHeight,
+    state.spatialPrepared = true;
+    fprintf(stderr, "[M1 Present] MetalFX spatial %s input=%ux%u output=%ux%u viewport=%ux%u\n",
+        texture ? "ready" : "unavailable, using Metal bilinear", extent.inputWidth, extent.inputHeight,
+        texture ? scalerExtent.outputWidth : 0, texture ? scalerExtent.outputHeight : 0,
         extent.outputWidth, extent.outputHeight);
 }
 
@@ -313,18 +327,26 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
 
     id<MTL4CommandBuffer> commands = [state.device newCommandBuffer];
     id<MTL4CommandAllocator> allocator = [state.device newCommandAllocator];
+    const double relativeAspect = (double)destination.width * source.height /
+        ((double)destination.height * source.width);
+    const float visibleFraction[] = { (float)std::min(relativeAspect, 1.0), (float)std::min(1.0 / relativeAspect, 1.0) };
+    id<MTLBuffer> viewportUniforms = [state.device newBufferWithBytes:visibleFraction length:sizeof(visibleFraction)
+        options:MTLResourceStorageModeShared];
     MTL4ArgumentTableDescriptor *argumentDescriptor = [MTL4ArgumentTableDescriptor new];
+    argumentDescriptor.maxBufferBindCount = 1;
     argumentDescriptor.maxTextureBindCount = 1;
     NSError *error = nil;
     id<MTL4ArgumentTable> arguments = [state.device newArgumentTableWithDescriptor:argumentDescriptor error:&error];
     MTLResidencySetDescriptor *residencyDescriptor = [MTLResidencySetDescriptor new];
-    residencyDescriptor.initialCapacity = scaler ? 2 : 1;
+    residencyDescriptor.initialCapacity = scaler ? 3 : 2;
     id<MTLResidencySet> residency = [state.device newResidencySetWithDescriptor:residencyDescriptor error:&error];
-    if (!commands || !allocator || !arguments || !residency) return false;
+    if (!commands || !allocator || !viewportUniforms || !arguments || !residency) return false;
 
     [residency addAllocation:frame.color];
+    [residency addAllocation:viewportUniforms];
     if (scaler) [residency addAllocation:source];
     [residency commit];
+    [arguments setAddress:viewportUniforms.gpuAddress atIndex:0];
     [arguments setTexture:source.gpuResourceID atIndex:0];
     [commands beginCommandBufferWithAllocator:allocator];
     [commands useResidencySet:residency];
@@ -364,7 +386,7 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     }
 
     NSMutableArray *retained = [NSMutableArray arrayWithArray:@[state.queue, state.pipeline, commands, allocator,
-        arguments, residency, drawableResidency, drawable, frame.color, frame.ready, frame.release, state.workDone]];
+        arguments, viewportUniforms, residency, drawableResidency, drawable, frame.color, frame.ready, frame.release, state.workDone]];
     if (scaler) [retained addObjectsFromArray:@[scaler, source]];
     const uint64_t frameID = frame.id;
     const uint64_t generation = frame.generation;
@@ -389,8 +411,8 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     [state.queue waitForEvent:frame.ready value:frame.readyValue];
     [state.queue waitForDrawable:drawable];
     [state.queue commit:batch count:1 options:options];
-    [state.queue signalDrawable:drawable];
     [state.queue signalEvent:frame.release value:frame.releaseValue];
+    [state.queue signalDrawable:drawable];
     [state.queue signalEvent:state.workDone value:++state.workSubmitted];
     [drawable present];
     state.lastRelease = frame.release;
@@ -506,6 +528,7 @@ bool RAYM1PresentClaim(id<MTLDevice> device) {
         state.scaler = nil;
         state.scaledColor = nil;
         state.spatialExtent = {};
+        state.spatialPrepared = false;
         ++state.preparation;
         state.claimed = true;
     }
@@ -529,13 +552,15 @@ bool RAYM1PresentCanScale(uint32_t inputWidth, uint32_t inputHeight,
     if (!state.claimed || !state.active || state.failed) return false;
     if (mode == RAYM1PresentCopy) return inputWidth == outputWidth && inputHeight == outputHeight;
     if (mode == RAYM1PresentBilinear) return true;
-    if (mode != RAYM1PresentSpatial || ![MTLFXSpatialScalerDescriptor supportsMetal4FX:state.device]) return false;
+    if (mode != RAYM1PresentSpatial) return false;
+    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:state.device]) return true;
 
     const Extent extent{inputWidth, inputHeight, outputWidth, outputHeight};
-    if (state.spatialExtent == extent) return state.scaler != nil;
+    if (state.spatialExtent == extent) return state.spatialPrepared;
     state.spatialExtent = extent;
     state.scaler = nil;
     state.scaledColor = nil;
+    state.spatialPrepared = false;
     id<MTLDevice> device = state.device;
     const uint64_t preparation = ++state.preparation;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ prepareSpatial(device, extent, preparation); });

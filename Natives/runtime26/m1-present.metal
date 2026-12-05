@@ -13,7 +13,10 @@ vertex PresentationVertex rayM1PresentVertex(uint index [[vertex_id]]) {
 }
 
 fragment float4 rayM1PresentFragment(PresentationVertex input [[stage_in]],
+                                    constant float2 &visibleFraction [[buffer(0)]],
                                     texture2d<float> color [[texture(0)]]) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    return float4(color.sample(linearSampler, input.uv).rgb, 1.0f);
+    // RenderPearl stores row zero at the bottom of its world and GUI textures.
+    const float2 uv = float2(input.uv.x, 1.0f - input.uv.y);
+    return float4(color.sample(linearSampler, (uv - 0.5f) * visibleFraction + 0.5f).rgb, 1.0f);
 }

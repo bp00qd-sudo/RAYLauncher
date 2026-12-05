@@ -36,7 +36,7 @@ struct MarkerStatus {
     std::atomic<bool> failed{false};
 };
 
-struct Marker {
+struct QueueMarker {
     id<MTLCommandBuffer> buffer = nil;
     std::shared_ptr<MarkerStatus> status;
     uint64_t preparedAtNs = 0;
@@ -45,7 +45,7 @@ struct Marker {
 struct Queue {
     id<MTLCommandQueue> metal = nil;
     std::vector<VkQueue> aliases;
-    Marker prepared;
+    QueueMarker prepared;
     bool preparing = false;
 };
 
@@ -57,7 +57,7 @@ struct Device {
     PFN_vkResetFences resetFences = nullptr;
     std::array<PresentFence, presentFenceCount> fences;
     std::vector<std::shared_ptr<Queue>> queues;
-    std::vector<Marker> submittedMarkers;
+    std::vector<QueueMarker> submittedMarkers;
     uint64_t markerGeneration = 0;
     bool presentFences = false;
     bool presentGap = false;
@@ -105,7 +105,7 @@ void prepareMarker(const std::shared_ptr<Device> &device, const std::shared_ptr<
     auto trackedQueue = queue;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            Marker marker;
+            QueueMarker marker;
             id<MTLCommandQueue> metal = trackedQueue->metal;
             id<MTLBuffer> scratch = [metal.device newBufferWithLength:4 options:MTLResourceStorageModePrivate];
             if (scratch) {
@@ -339,7 +339,7 @@ VkResult RAYM0bLifecyclePresent(VkQueue queue, const VkPresentInfoKHR *info, PFN
 }
 
 void RAYM0bLifecycleSetActive(uint64_t generation) {
-    std::vector<Marker> retired;
+    std::vector<QueueMarker> retired;
     std::lock_guard lock(lifecycleMutex);
     if (generation < activeGeneration) return;
     activeGeneration = generation;
@@ -353,7 +353,7 @@ void RAYM0bLifecycleSetActive(uint64_t generation) {
 bool RAYM0bLifecycleCommitMarkers(uint64_t generation, uint64_t deadlineNs) {
     if (!pthread_main_np()) return false;
     const uint64_t preparationDeadline = std::min(deadlineNs, monotonicNs() + markerPreparationNs);
-    std::vector<Marker> markers;
+    std::vector<QueueMarker> markers;
     {
         std::unique_lock lock(lifecycleMutex);
         if (generation < activeGeneration) return false;
@@ -411,13 +411,13 @@ bool RAYM0bLifecycleCommitMarkers(uint64_t generation, uint64_t deadlineNs) {
     }
     // UIKit serializes these commits with sceneDidEnterBackground. Workers
     // never commit so a late preparation cannot submit to a background queue.
-    for (const Marker &marker : markers) [marker.buffer commit];
+    for (const QueueMarker &marker : markers) [marker.buffer commit];
     return true;
 }
 
 bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs, bool metalOwner) {
     std::shared_ptr<Device> device;
-    std::vector<Marker> markers;
+    std::vector<QueueMarker> markers;
     std::array<VkFence, presentFenceCount> pending;
     size_t pendingCount = 0;
     bool covered;
@@ -443,7 +443,7 @@ bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs, boo
     for (;;) {
         scheduled = !markers.empty();
         completed = !markers.empty();
-        for (const Marker &marker : markers) {
+        for (const QueueMarker &marker : markers) {
             scheduled &= marker.status->scheduled.load();
             completed &= marker.status->completed.load();
             failed |= marker.status->failed.load();
