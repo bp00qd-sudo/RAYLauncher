@@ -28,6 +28,7 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device,
 void RAYM0bFrameAbort(uint64_t id, bool recordingDiscarded);
 void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result,
                               bool allowMetal, uint64_t activeGeneration);
+void RAYM0bFrameCancelReuse(uint64_t inactiveGeneration);
 bool RAYM0bFrameDrainComplete(void);
 bool RAYM0bFrameRetireDevice(VkDevice device);
 

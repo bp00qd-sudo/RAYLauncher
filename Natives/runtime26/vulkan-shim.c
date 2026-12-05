@@ -266,6 +266,8 @@ EXPORT bool RAYVulkanSetActive(bool active) {
     if (active) {
         if (atomic_load(&m0bMode)) RAYM0bLifecycleSetActive(next >> 32);
         notifyWaiters();
+    } else if (atomic_load(&m0bVerifyReuse)) {
+        RAYM0bFrameCancelReuse(next >> 32);
     }
     fprintf(stderr, "[Vulkan Shim] Scene %llu %s, %llu Vulkan calls in flight\n",
             (unsigned long long)(next >> 32), active ? "active" : "inactive",

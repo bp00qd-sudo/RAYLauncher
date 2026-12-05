@@ -78,6 +78,7 @@ struct ReuseTest {
     id<MTLSharedEvent> ready;
     id<MTLSharedEvent> released;
     VkSemaphore releaseSemaphore = VK_NULL_HANDLE;
+    uint64_t generation = 0;
     uint64_t heldValue = 0;
     uint64_t heldTicket = 0;
     std::atomic<bool> gateOpened{false};
@@ -142,6 +143,9 @@ std::mutex poolMutex;
 Pool *pool = nullptr;
 uint64_t lastTicket = 0;
 bool reuseTestStarted = false;
+std::mutex reuseCancellationMutex;
+uint64_t reuseCancelledThrough = 0;
+std::weak_ptr<ReuseTest> cancellableReuseTest;
 
 bool check(VkResult result, const char *operation) {
     if (result == VK_SUCCESS) return true;
@@ -391,18 +395,25 @@ bool openReuseGate(ReuseTest &test) {
 
 id<MTLSharedEvent> startReuseTest(Pool &target, const Slot &slot, const Frame &frame) {
     if (!target.verifyReuse || reuseTestStarted || target.completed < reuseWarmupFrames) return nil;
-    reuseTestStarted = true;
     auto test = std::make_shared<ReuseTest>();
     test->gate = [target.metal newSharedEvent];
     if (!test->gate) {
+        reuseTestStarted = true;
         fprintf(stderr, "[M0b] Reuse verification unavailable: Metal test event creation failed\n");
         return nil;
     }
     test->ready = slot.readyEvent;
     test->released = slot.releaseEvent;
     test->releaseSemaphore = slot.released;
+    test->generation = target.generation;
     test->heldValue = frame.readyValue;
     test->heldTicket = frame.id;
+    {
+        std::lock_guard lock(reuseCancellationMutex);
+        if (target.generation <= reuseCancelledThrough) return nil;
+        cancellableReuseTest = test;
+    }
+    reuseTestStarted = true;
     target.reuseTest = test;
 
     fprintf(stderr, "[M0b] Reuse verification holding Metal read of frame %llu for up to %lld ms after %llu completed frames\n",
@@ -420,7 +431,7 @@ id<MTLSharedEvent> startReuseTest(Pool &target, const Slot &slot, const Frame &f
 void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const VkSubmitInfo2 &submit) {
     auto test = target.reuseTest;
     if (!test || test->observationQueued || test->gateOpened.load() || test->releaseSemaphore != slot.released ||
-        test->heldValue != frame.waitedRelease) return;
+        frame.depthDoneValue != test->heldValue + 1) return;
     test->observationQueued = true;
 
     const bool hasReleaseWait = submit.waitSemaphoreInfoCount && std::any_of(submit.pWaitSemaphoreInfos,
@@ -428,7 +439,7 @@ void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const 
             return wait.semaphore == test->releaseSemaphore && wait.value == test->heldValue &&
                 (wait.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) != 0;
         });
-    if (!hasReleaseWait) {
+    if (frame.waitedRelease != test->heldValue || !hasReleaseWait) {
         if (openReuseGate(*test)) {
             fprintf(stderr, "[M0b] Reuse verification FAIL: successor frame %llu omitted its Metal release wait\n",
                     (unsigned long long)frame.id);
@@ -730,14 +741,22 @@ void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkRe
     }
 }
 
+void RAYM0bFrameCancelReuse(uint64_t inactiveGeneration) {
+    std::shared_ptr<ReuseTest> test;
+    {
+        std::lock_guard lock(reuseCancellationMutex);
+        reuseCancelledThrough = std::max(reuseCancelledThrough, inactiveGeneration);
+        test = cancellableReuseTest.lock();
+    }
+    if (test && test->generation <= inactiveGeneration && openReuseGate(*test)) {
+        fprintf(stderr, "[M0b] Reuse verification stopped during scene drain\n");
+    }
+}
+
 bool RAYM0bFrameDrainComplete(void) {
     std::unique_lock lock(poolMutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
-    if (!pool) return true;
-    if (pool->reuseTest && openReuseGate(*pool->reuseTest)) {
-        fprintf(stderr, "[M0b] Reuse verification stopped during scene drain\n");
-    }
-    return !hasTrackedWork(*pool, false);
+    return !pool || !hasTrackedWork(*pool, false);
 }
 
 bool RAYM0bFrameRetireDevice(VkDevice device) {
