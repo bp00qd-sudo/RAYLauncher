@@ -125,6 +125,7 @@ void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset);
 void CallbackBridge_sendKeycode(int keycode, jchar keychar, int scancode, int modifiers, BOOL isDown);
 void CallbackBridge_pauseGameIfNeed();
 BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error);
-void RAYSDLSetFocus(BOOL active);
+BOOL RAYMinecraft26SetSceneActive(BOOL active);
+void RAYMinecraft26EnterBackground(void);
 BOOL RAYSDLSubmitText(NSString *text);
 NSURL *RAYLauncherLogURL(void);

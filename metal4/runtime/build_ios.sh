@@ -148,20 +148,32 @@ build_jna() {
 build_moltenvk() {
     local framework='MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK'
     tar -xf "$archive" -C "$tmp" "$framework" MoltenVK/LICENSE
-    stage_dylib "$tmp/$framework" libMoltenVK.dylib
+    # The shim opens the official image by absolute path. Keep its install name.
+    cp "$tmp/$framework" "$stage_dir/libMoltenVK.dylib"
+    chmod u+w "$stage_dir/libMoltenVK.dylib"
     stage_license MoltenVK.txt "$tmp/MoltenVK/LICENSE"
+}
+
+build_vulkan_shim() {
+    "$clang" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fvisibility=hidden \
+        -I"$jdk/include" -I"$jdk/include/darwin" -I"$repo_dir/Natives/external/mesa" \
+        -dynamiclib -install_name @rpath/libRAYVulkan.dylib \
+        "$repo_dir/Natives/runtime26/vulkan-shim.c" -o "$stage_dir/libRAYVulkan.dylib"
 }
 
 verify_library() {
     local name="$1" path="$stage_dir/$1"
     shift
-    local build symbols dependency
+    local build symbols dependency install_name="@rpath/$name"
     [[ "$(xcrun lipo -archs "$path")" == arm64 ]]
     build="$(xcrun vtool -show-build "$path")"
     [[ "$build" == *'platform IOS'* ]]
     if [[ "$name" != 'libMoltenVK.dylib' ]]; then
         [[ "$build" == *'minos 26.0'* && "$build" == *'sdk 26.2'* ]]
+    else
+        install_name='@rpath/MoltenVK.framework/MoltenVK'
     fi
+    [[ "$(xcrun otool -D "$path" | sed -n '2p')" == "$install_name" ]]
     symbols="$(xcrun nm -gUj "$path")"
     for symbol in "$@"; do
         if ! grep -Fqx "_$symbol" <<<"$symbols"; then
@@ -171,7 +183,7 @@ verify_library() {
     done
     while IFS= read -r dependency; do
         case "$dependency" in
-            /System/Library/*|/usr/lib/*|"@rpath/$name") ;;
+            /System/Library/*|/usr/lib/*|"$install_name") ;;
             *)
                 printf '%s depends on unexpected image %s\n' "$name" "$dependency" >&2
                 exit 1
@@ -186,6 +198,7 @@ build_libffi
 build_lwjgl
 build_jna
 build_moltenvk
+build_vulkan_shim
 build_providers
 verify_library liblwjgl.dylib JNI_OnLoad \
     Java_org_lwjgl_system_MemoryUtil_ngetPageSize Java_org_lwjgl_system_MemoryUtil_ngetCacheLineSize \
@@ -194,7 +207,13 @@ verify_library liblwjgl.dylib JNI_OnLoad \
 verify_library liblwjgl_opengl.dylib Java_org_lwjgl_opengl_GL32C_glDeleteSync
 verify_library liblwjgl_stb.dylib Java_org_lwjgl_stb_STBImage_nstbi_1load__JJJJI
 verify_library liblwjgl_vma.dylib Java_org_lwjgl_util_vma_Vma_nvmaCreateAllocator
-verify_library libMoltenVK.dylib vkGetInstanceProcAddr vkExportMetalObjectsEXT
+verify_library libMoltenVK.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr vkExportMetalObjectsEXT \
+    vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
+    vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle
+verify_library libRAYVulkan.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr \
+    vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
+    vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle RAYVulkanInitialize RAYVulkanSetActive RAYVulkanEnterBackground \
+    Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive Java_net_kdt_pojavlaunch_SceneGate_awaitForeground
 verify_library libSDL3.dylib SDL_Vulkan_CreateSurface SDL_GetWindowProperties RAYSDL_AttachView
 verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options_set_include_callbacks
 verify_library libspirv-cross.dylib spvc_context_create spvc_compiler_compile

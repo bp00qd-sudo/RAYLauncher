@@ -14,11 +14,12 @@ int main(int argc, char **argv) {
         NSString *root = [NSString stringWithUTF8String:argv[1]];
         NSString *gameDir = [root stringByAppendingPathComponent:@"instances/test"];
         NSString *path = [gameDir stringByAppendingPathComponent:@"options.txt"];
-        windowWidth = 2556;
-        windowHeight = 1179;
+        const int framebufferWidth = 2556;
+        const int framebufferHeight = 1179;
 
         NSError *error = nil;
         BOOL success = [MinecraftOptionUtils setupOptionsAtGameDir:gameDir windowWidth:852 windowHeight:393
+                                                framebufferWidth:framebufferWidth framebufferHeight:framebufferHeight
                                                      preferVulkan:YES error:&error];
         require(success, [NSString stringWithFormat:@"Fresh instance: %@", error]);
         NSString *fresh = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
@@ -26,11 +27,12 @@ int main(int argc, char **argv) {
         require([fresh containsString:@"overrideWidth:852\n"] && [fresh containsString:@"overrideHeight:393\n"],
                 @"SDL window overrides must be in points");
 
-        NSString *userOptions = @"guiScale:2\nrenderDistance:8\ncustomOption:kept\npreferredGraphicsBackend:\"opengl\"\n"
-                                @"overrideWidth:2556\noverrideHeight:1178\n";
+        NSString *userOptions = @"guiScale:2\r\nrenderDistance:8\ncustomOption:kept\r\npreferredGraphicsBackend:\"opengl\"\r\n"
+                                @"overrideWidth:2556\r\noverrideHeight:1178\r\n";
         require([userOptions writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error],
                 @"Could not seed existing options");
         require([MinecraftOptionUtils setupOptionsAtGameDir:gameDir windowWidth:852 windowHeight:393
+                                         framebufferWidth:framebufferWidth framebufferHeight:framebufferHeight
                                               preferVulkan:YES error:&error],
                 @"Could not update existing options");
         NSString *updated = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
@@ -40,9 +42,12 @@ int main(int argc, char **argv) {
                 [updated containsString:@"preferredGraphicsBackend:\"vulkan\""] &&
                 ![updated containsString:@"preferredGraphicsBackend:\"opengl\""],
                 @"Existing options or backend update were lost");
+        require(![updated containsString:@"\r"] && ![updated containsString:@"\n\n"],
+                @"CRLF input produced extra blank lines");
 
         NSString *legacy = [root stringByAppendingPathComponent:@"legacy"];
-        require([MinecraftOptionUtils setupOptionsAtGameDir:legacy windowWidth:windowWidth windowHeight:windowHeight
+        require([MinecraftOptionUtils setupOptionsAtGameDir:legacy windowWidth:framebufferWidth windowHeight:framebufferHeight
+                                         framebufferWidth:framebufferWidth framebufferHeight:framebufferHeight
                                               preferVulkan:NO error:&error],
                 @"Could not prepare legacy options");
         NSString *legacyOptions = [NSString stringWithContentsOfFile:[legacy stringByAppendingPathComponent:@"options.txt"]
@@ -57,6 +62,7 @@ int main(int argc, char **argv) {
         require([invalid writeToFile:path atomically:YES], @"Could not seed invalid options");
         error = nil;
         require(![MinecraftOptionUtils setupOptionsAtGameDir:gameDir windowWidth:852 windowHeight:393
+                                          framebufferWidth:framebufferWidth framebufferHeight:framebufferHeight
                                                preferVulkan:YES error:&error] && error,
                 @"Invalid options did not report an error");
         require([[NSData dataWithContentsOfFile:path] isEqualToData:invalid], @"Invalid options were overwritten");

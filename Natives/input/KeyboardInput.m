@@ -1,4 +1,5 @@
 #import "KeyboardInput.h"
+#import "../JavaLauncher.h"
 #import "../utils.h"
 
 #include "../glfw_keycodes.h"
@@ -91,7 +92,7 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
 + (BOOL)sendKeyEvent:(UIKey *)key down:(BOOL)isDown {
     char modifiers = 0;
 
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         CallbackBridge_nativeSendKey(0, (int)key.keyCode, isDown, 0);
         if (isDown && key.characters.length < 11 &&
             !(key.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl))) {

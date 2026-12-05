@@ -5,7 +5,7 @@
 @property(nonatomic) NSString *optionsPath;
 @property(nonatomic) NSMutableArray<NSString *> *lineList;
 - (BOOL)loadWithError:(NSError **)error;
-- (void)applyMCGuiScale;
+- (void)applyMCGuiScaleWithWidth:(int)width height:(int)height;
 - (BOOL)saveWithError:(NSError **)error;
 @end
 
@@ -14,16 +14,19 @@
 + (BOOL)setupOptionsAtGameDir:(NSString *)gameDir
                 windowWidth:(int)width
                windowHeight:(int)height
+           framebufferWidth:(int)framebufferWidth
+          framebufferHeight:(int)framebufferHeight
                 preferVulkan:(BOOL)preferVulkan
                         error:(NSError **)error {
-    NSAssert(windowWidth > 0 && windowHeight > 0, @"called before setting windowWidth/windowHeight?");
+    NSAssert(width > 0 && height > 0 && framebufferWidth > 0 && framebufferHeight > 0,
+             @"Window and framebuffer dimensions must be positive");
     MinecraftOptionUtils *options = [MinecraftOptionUtils sharedInstance];
     options.optionsPath = [gameDir stringByAppendingPathComponent:@"options.txt"];
     if (![NSFileManager.defaultManager createDirectoryAtPath:gameDir withIntermediateDirectories:YES attributes:nil error:error] ||
         ![options loadWithError:error]) {
         return NO;
     }
-    [options applyMCGuiScale];
+    [options applyMCGuiScaleWithWidth:framebufferWidth height:framebufferHeight];
     [options setKey:@"fullscreen" value:@"false"];
     [options setKey:@"overrideWidth" value:@(width).stringValue];
     [options setKey:@"overrideHeight" value:@(height).stringValue];
@@ -66,7 +69,9 @@
         return NO;
     }
 
-    self.lineList = [[contents componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
+    [contents enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
+        [self.lineList addObject:line];
+    }];
     return YES;
 }
 
@@ -134,15 +139,14 @@
     if (![self loadWithError:&error]) {
         NSLog(@"Could not load options.txt: %@", error);
     }
-    [self applyMCGuiScale];
+    [self applyMCGuiScaleWithWidth:windowWidth height:windowHeight];
     self.lineList = nil;
 }
 
-- (void)applyMCGuiScale {
+- (void)applyMCGuiScaleWithWidth:(int)width height:(int)height {
     guiScale = [self getValueForKey:@"guiScale"].intValue;
-    //guiScale = (str == null ? 0 :Integer.parseInt(str));
 
-    int scale = MAX(MIN(windowWidth / 320, windowHeight / 240), 1);
+    int scale = MAX(MIN(width / 320, height / 240), 1);
     if(scale < guiScale || guiScale == 0){
         guiScale = scale;
     }

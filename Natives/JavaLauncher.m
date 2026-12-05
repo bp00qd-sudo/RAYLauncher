@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <libgen.h>
 #include <spawn.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +23,19 @@
 
 #define fm NSFileManager.defaultManager
 
-extern char **environ;
+JLI_Launch_func *pJLI_Launch;
+
+static atomic_flag jvmLaunchInProgress = ATOMIC_FLAG_INIT;
+static _Atomic bool minecraft26RuntimeActive;
+static _Atomic bool javaGUILaunchActive;
+
+BOOL RAYMinecraft26RuntimeIsActive(void) {
+    return atomic_load_explicit(&minecraft26RuntimeActive, memory_order_acquire);
+}
+
+BOOL RAYJavaGUILaunchIsActive(void) {
+    return atomic_load_explicit(&javaGUILaunchActive, memory_order_acquire);
+}
 
 BOOL usesMinecraft26Runtime(id target) {
     if (![target isKindOfClass:NSDictionary.class]) return NO;
@@ -77,7 +91,7 @@ void init_loadCustomEnv() {
     }
 }
 
-void init_loadCustomJvmFlags(int* argc, const char** argv) {
+static void appendCustomJvmFlags(NSMutableArray<NSString *> *arguments) {
     NSString *jvmargs = [PLProfiles resolveKeyForCurrentProfile:@"javaArgs"];
     if (jvmargs == nil) return;
     // Make the separator happy
@@ -99,14 +113,13 @@ void init_loadCustomJvmFlags(int* argc, const char** argv) {
         }
         if (ignore) continue;
 
-        ++*argc;
-        argv[*argc] = [@"-" stringByAppendingString:jvmarg].UTF8String;
-
-        NSLog(@"[JavaLauncher] Added custom JVM flag: %s", argv[*argc]);
+        NSString *flag = [@"-" stringByAppendingString:jvmarg];
+        [arguments addObject:flag];
+        NSLog(@"[JavaLauncher] Added custom JVM flag: %@", flag);
     }
 }
 
-int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion) {
+static int launchJVMInternal(NSString *username, id launchTarget, int width, int height, int minVersion) {
     NSLog(@"[JavaLauncher] Beginning JVM launch");
 
     init_loadDefaultEnv();
@@ -119,13 +132,15 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     NSString *frameworksPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
     NSString *native26Path = [frameworksPath stringByAppendingPathComponent:@"minecraft26"];
     NSString *agent26Path = [bundlePath stringByAppendingPathComponent:@"raylauncher-minecraft26-agent.jar"];
-    __block int optionWidth = windowWidth;
-    __block int optionHeight = windowHeight;
+    NSString *vulkanShimPath = [native26Path stringByAppendingPathComponent:@"libRAYVulkan.dylib"];
+    __block int optionWidth = width;
+    __block int optionHeight = height;
     if (minecraft26) {
         if (@available(iOS 26.0, *)) {
             if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
                 ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libSDL3.dylib"]] ||
                 ![fm fileExistsAtPath:[native26Path stringByAppendingPathComponent:@"libjnidispatch.dylib"]] ||
+                ![fm fileExistsAtPath:vulkanShimPath] ||
                 ![fm fileExistsAtPath:agent26Path]) {
                 UIKit_returnToSplitView();
                 showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires the RAYLauncher iOS runtime build.");
@@ -136,20 +151,24 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             showDialog(localize(@"Error", nil), @"Minecraft 26.3 requires iOS 26 or later in RAYLauncher.");
             return 1;
         }
-        setenv("AME_MINECRAFT26", "1", 1);
+        // Keep driver submission inside the Vulkan entries tracked by the shim.
         setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1", 1);
+        setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 1);
         setenv("SDL_VIDEO_DRIVER", "uikit", 1);
-        setenv("SDL_VULKAN_LIBRARY", [native26Path stringByAppendingPathComponent:@"libMoltenVK.dylib"].UTF8String, 1);
+        setenv("SDL_VULKAN_LIBRARY", vulkanShimPath.fileSystemRepresentation, 1);
         __block NSString *sdlError = nil;
         void (^attachSDL)(void) = ^{
             GameSurfaceView *surface = SurfaceViewController.surface;
             NSString *error = nil;
-            RAYSDLPrepare(surface,
-                          [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &error);
-            sdlError = error;
+            if (!RAYSDLPrepare(surface,
+                               [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &error)) {
+                sdlError = error ?: @"Could not attach the SDL game view.";
+                return;
+            }
             // Minecraft's SDL window and pointer use points. The swapchain uses pixels.
             optionWidth = (int)surface.bounds.size.width;
             optionHeight = (int)surface.bounds.size.height;
+            atomic_store_explicit(&minecraft26RuntimeActive, true, memory_order_release);
         };
         if (NSThread.isMainThread) {
             attachSDL();
@@ -162,8 +181,6 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             showDialog(localize(@"Error", nil), sdlError);
             return 1;
         }
-    } else {
-        unsetenv("AME_MINECRAFT26");
     }
 
     DeviceGetJITFlags(YES); // refresh JIT flags right after loading env
@@ -276,13 +293,15 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     NSLog(@"[JavaLauncher] JAVA_HOME has been set to %@", javaHome);
 
     int allocmem;
-    if (getPrefBool(@"java.auto_ram")) {
+    BOOL autoRam = getPrefBool(@"java.auto_ram");
+    if (autoRam) {
         CGFloat autoRatio = getEntitlementValue(@"com.apple.private.memorystatus") ? 0.4 : 0.25;
         allocmem = roundf((NSProcessInfo.processInfo.physicalMemory >> 20) * autoRatio);
+        if (minecraft26) allocmem = MIN(allocmem, 1536);
     } else {
         allocmem = getPrefInt(@"java.allocated_memory");
     }
-    NSLog(@"[JavaLauncher] Max RAM allocation is set to %d MB", allocmem);
+    NSLog(@"[JavaLauncher] Effective JVM heap -Xmx%dM (%@)", allocmem, autoRam ? @"automatic" : @"manual");
     if (!validateVirtualMemorySpace(allocmem)) {
         UIKit_returnToSplitView();
         if (getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit")) {
@@ -296,6 +315,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     // Setup options.txt
     NSError *optionsError = nil;
     if (![MinecraftOptionUtils setupOptionsAtGameDir:gameDir windowWidth:optionWidth windowHeight:optionHeight
+                                  framebufferWidth:width framebufferHeight:height
                                        preferVulkan:minecraft26 error:&optionsError]) {
         NSString *message = [NSString stringWithFormat:@"Could not prepare options.txt in %@: %@", gameDir, optionsError.localizedDescription];
         NSLog(@"[JavaLauncher] %@", message);
@@ -309,31 +329,31 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         NSLog(@"[RAYLauncher] SDL window %dx%d pt, drawable %dx%d px", optionWidth, optionHeight, width, height);
     }
     
-    int margc = -1;
-    const char *margv[1000];
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NSString *> *arguments = [NSMutableArray array];
 
-    margv[++margc] = [NSString stringWithFormat:@"%@/bin/java", javaHome].UTF8String;
-    margv[++margc] = "-XstartOnFirstThread";
+    [arguments addObject:[NSString stringWithFormat:@"%@/bin/java", javaHome]];
+    [arguments addObject:@"-XstartOnFirstThread"];
     if (!launchJar) {
-        margv[++margc] = "-Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader";
+        [arguments addObject:@"-Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader"];
     }
-    margv[++margc] = "-Xms128M";
-    margv[++margc] = [NSString stringWithFormat:@"-Xmx%dM", allocmem].UTF8String;
+    [arguments addObject:@"-Xms128M"];
+    [arguments addObject:[NSString stringWithFormat:@"-Xmx%dM", allocmem]];
     NSString *nativePath = minecraft26 ? [NSString stringWithFormat:@"%@:%@", native26Path, frameworksPath] : frameworksPath;
-    margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@", nativePath].UTF8String;
-    margv[++margc] = [NSString stringWithFormat:@"-Duser.dir=%@", gameDir].UTF8String;
-    margv[++margc] = [NSString stringWithFormat:@"-Duser.home=%s", getenv("AME_HOME")].UTF8String;
-    margv[++margc] = [NSString stringWithFormat:@"-Duser.timezone=%@", NSTimeZone.localTimeZone.name].UTF8String;
+    if (!minecraft26) {
+        [arguments addObject:[NSString stringWithFormat:@"-Djava.library.path=%@", nativePath]];
+        [arguments addObject:@"-Dorg.lwjgl.system.allocator=system"];
+    }
+    [arguments addObject:[NSString stringWithFormat:@"-Duser.dir=%@", gameDir]];
+    [arguments addObject:[NSString stringWithFormat:@"-Duser.home=%s", getenv("AME_HOME")]];
+    [arguments addObject:[NSString stringWithFormat:@"-Duser.timezone=%@", NSTimeZone.localTimeZone.name]];
     NSURL *runLog = RAYLauncherLogURL();
     if (runLog) {
-        margv[++margc] = [NSString stringWithFormat:@"-XX:ErrorFile=%@-hs_err_pid%%p.log",
-                          runLog.URLByDeletingPathExtension.path].UTF8String;
+        [arguments addObject:[NSString stringWithFormat:@"-XX:ErrorFile=%@-hs_err_pid%%p.log",
+                          runLog.URLByDeletingPathExtension.path]];
     }
-    margv[++margc] = [NSString stringWithFormat:@"-DUIScreen.maximumFramesPerSecond=%d", (int)UIScreen.mainScreen.maximumFramesPerSecond].UTF8String;
-    margv[++margc] = "-Dorg.lwjgl.glfw.checkThread0=false";
-    margv[++margc] = "-Dorg.lwjgl.system.allocator=system";
-    //margv[++margc] = "-Dorg.lwjgl.util.NoChecks=true";
-    margv[++margc] = "-Dlog4j2.formatMsgNoLookups=true";
+    [arguments addObject:[NSString stringWithFormat:@"-DUIScreen.maximumFramesPerSecond=%d", (int)UIScreen.mainScreen.maximumFramesPerSecond]];
+    [arguments addObject:@"-Dorg.lwjgl.glfw.checkThread0=false"];
+    [arguments addObject:@"-Dlog4j2.formatMsgNoLookups=true"];
 
     // Preset OpenGL libname
     const char *glLibName = getenv("RENDERER");
@@ -342,79 +362,67 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             // workaround only applies to 1.20.2+
             glLibName = RENDERER_NAME_MTL_ANGLE;
         }
-        margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%s", glLibName].UTF8String;
+        [arguments addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%s", glLibName]];
     }
 
     NSString *compatibilityAgent = minecraft26 ? agent26Path : [librariesPath stringByAppendingPathComponent:@"patchjna_agent.jar"];
-    margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@", compatibilityAgent].UTF8String;
+    [arguments addObject:[NSString stringWithFormat:@"-javaagent:%@", compatibilityAgent]];
     if(getPrefBool(@"general.cosmetica")) {
-        margv[++margc] = [NSString stringWithFormat:@"-javaagent:%@/arc_dns_injector.jar=23.95.137.176", librariesPath].UTF8String;
+        [arguments addObject:[NSString stringWithFormat:@"-javaagent:%@/arc_dns_injector.jar=23.95.137.176", librariesPath]];
     }
 
     // Workaround random stack guard allocation crashes
-    margv[++margc] = "-XX:+UnlockExperimentalVMOptions";
-    margv[++margc] = "-XX:+DisablePrimordialThreadGuardPages";
+    [arguments addObject:@"-XX:+UnlockExperimentalVMOptions"];
+    [arguments addObject:@"-XX:+DisablePrimordialThreadGuardPages"];
 
     // On iOS 26, use mirror mapped JIT by default
     if (@available(iOS 26.0, *)) {
-        margv[++margc] = "-XX:+MirrorMappedCodeCache";
+        if (!minecraft26) [arguments addObject:@"-XX:+MirrorMappedCodeCache"];
     }
 
     // Disable Forge 1.16.x early progress window
-    margv[++margc] = "-Dfml.earlyprogresswindow=false";
+    [arguments addObject:@"-Dfml.earlyprogresswindow=false"];
 
-    // Load java
-    NSString *libjlipath8 = [NSString stringWithFormat:@"%@/lib/jli/libjli.dylib", javaHome]; // java 8
-    NSString *libjlipath11 = [NSString stringWithFormat:@"%@/lib/libjli.dylib", javaHome]; // java 11+
-    BOOL isJava8 = [fm fileExistsAtPath:libjlipath8];
-    setenv("INTERNAL_JLI_PATH", (isJava8 ? libjlipath8 : libjlipath11).UTF8String, 1);
-    void* libjli = dlopen(getenv("INTERNAL_JLI_PATH"), RTLD_GLOBAL);
-
-    if (!libjli) {
-        const char *error = dlerror();
-        NSLog(@"[Init] JLI lib = NULL: %s", error);
-        UIKit_returnToSplitView();
-        showDialog(localize(@"Error", nil), @(error));
-        return 1;
-    }
+    NSString *java8JLIPath = [javaHome stringByAppendingPathComponent:@"lib/jli/libjli.dylib"];
+    BOOL isJava8 = [fm fileExistsAtPath:java8JLIPath];
 
     // Setup Caciocavallo
-    margv[++margc] = "-Djava.awt.headless=false";
-    margv[++margc] = "-Dcacio.font.fontmanager=sun.awt.X11FontManager";
-    margv[++margc] = "-Dcacio.font.fontscaler=sun.font.FreetypeFontScaler";
-    margv[++margc] = [NSString stringWithFormat:@"-Dcacio.managed.screensize=%dx%d", width, height].UTF8String;
-    margv[++margc] = "-Dswing.defaultlaf=javax.swing.plaf.metal.MetalLookAndFeel";
+    [arguments addObject:@"-Djava.awt.headless=false"];
+    [arguments addObject:@"-Dcacio.font.fontmanager=sun.awt.X11FontManager"];
+    [arguments addObject:@"-Dcacio.font.fontscaler=sun.font.FreetypeFontScaler"];
+    [arguments addObject:[NSString stringWithFormat:@"-Dcacio.managed.screensize=%dx%d", width, height]];
+    [arguments addObject:@"-Dswing.defaultlaf=javax.swing.plaf.metal.MetalLookAndFeel"];
     if (isJava8) {
         // Setup Caciocavallo
-        margv[++margc] = "-Dawt.toolkit=net.java.openjdk.cacio.ctc.CTCToolkit";
-        margv[++margc] = "-Djava.awt.graphicsenv=net.java.openjdk.cacio.ctc.CTCGraphicsEnvironment";
+        [arguments addObject:@"-Dawt.toolkit=net.java.openjdk.cacio.ctc.CTCToolkit"];
+        [arguments addObject:@"-Djava.awt.graphicsenv=net.java.openjdk.cacio.ctc.CTCGraphicsEnvironment"];
     } else {
         // Required by Cosmetica to inject DNS
-        margv[++margc] = "--add-opens=java.base/java.net=ALL-UNNAMED";
+        [arguments addObject:@"--add-opens=java.base/java.net=ALL-UNNAMED"];
 
         // Setup Caciocavallo
-        margv[++margc] = "-Dawt.toolkit=com.github.caciocavallosilano.cacio.ctc.CTCToolkit";
-        margv[++margc] = "-Djava.awt.graphicsenv=com.github.caciocavallosilano.cacio.ctc.CTCGraphicsEnvironment";
+        [arguments addObject:@"-Dawt.toolkit=com.github.caciocavallosilano.cacio.ctc.CTCToolkit"];
+        [arguments addObject:@"-Djava.awt.graphicsenv=com.github.caciocavallosilano.cacio.ctc.CTCGraphicsEnvironment"];
 
         // Required by Caciocavallo17 to access internal API
-        margv[++margc] = "--add-exports=java.desktop/java.awt=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/java.awt.peer=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.awt.image=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/java.awt.dnd.peer=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.awt=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.awt.event=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.awt.datatransfer=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.desktop/sun.font=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.base/sun.security.action=ALL-UNNAMED";
-        margv[++margc] = "--add-opens=java.base/java.util=ALL-UNNAMED";
-        margv[++margc] = "--add-opens=java.desktop/java.awt=ALL-UNNAMED";
-        margv[++margc] = "--add-opens=java.desktop/sun.font=ALL-UNNAMED";
-        margv[++margc] = "--add-opens=java.desktop/sun.java2d=ALL-UNNAMED";
-        margv[++margc] = "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED";
+        [arguments addObject:@"--add-exports=java.desktop/java.awt=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/java.awt.peer=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.awt.image=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.java2d=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/java.awt.dnd.peer=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.awt=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.awt.event=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.awt.datatransfer=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.desktop/sun.font=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.base/sun.security.action=ALL-UNNAMED"];
+        [arguments addObject:@"--add-opens=java.base/java.util=ALL-UNNAMED"];
+        [arguments addObject:@"--add-opens=java.desktop/java.awt=ALL-UNNAMED"];
+        [arguments addObject:@"--add-opens=java.desktop/sun.font=ALL-UNNAMED"];
+        [arguments addObject:@"--add-opens=java.desktop/sun.java2d=ALL-UNNAMED"];
+        [arguments addObject:@"--add-opens=java.base/java.lang.reflect=ALL-UNNAMED"];
 
         // TODO: workaround, will be removed once the startup part works without PLaunchApp
-        margv[++margc] = "--add-exports=cpw.mods.bootstraplauncher/cpw.mods.bootstraplauncher=ALL-UNNAMED";
+        [arguments addObject:@"--add-exports=cpw.mods.bootstraplauncher/cpw.mods.bootstraplauncher=ALL-UNNAMED"];
     }
 
     // Add Caciocavallo bootclasspath
@@ -426,39 +434,46 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             cacio_classpath = [NSString stringWithFormat:@"%@:%@/%@", cacio_classpath, cacio_libs_path, file];
         }
     }
-    margv[++margc] = cacio_classpath.UTF8String;
+    [arguments addObject:cacio_classpath];
 
     // FIXME: the JVM arg is deprecated; and it is currently broken for Java 25
-    if (!getenv("JVM_KEEP_UseCompressedClassPointers") || !getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing")) {
+    if (!minecraft26 && (!getenv("JVM_KEEP_UseCompressedClassPointers") ||
+                        !getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing"))) {
         // In jailed environment, where extended virtual addressing entitlement isn't
         // present (for free dev account), allocating compressed space fails.
         // FIXME: does extended VA allow allocating compressed class space?
-        margv[++margc] = "-XX:-UseCompressedClassPointers";
+        [arguments addObject:@"-XX:-UseCompressedClassPointers"];
     }
 
     if ([launchTarget isKindOfClass:NSDictionary.class]) {
         for (NSString *arg in launchTarget[@"arguments"][@"jvm_processed"]) {
-            margv[++margc] = arg.UTF8String;
+            if (minecraft26 && ([arg hasPrefix:@"-Xms"] || [arg hasPrefix:@"-Xmx"])) continue;
+            [arguments addObject:arg];
         }
     }
 
-    init_loadCustomJvmFlags(&margc, (const char **)margv);
+    appendCustomJvmFlags(arguments);
     if (minecraft26) {
-        margv[++margc] = "--enable-native-access=ALL-UNNAMED";
-        margv[++margc] = "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED";
-        margv[++margc] = "-XX:StackShadowPages=32";
-        margv[++margc] = "-XX:+MirrorMappedCodeCache";
-        margv[++margc] = "-XX:-UseCompressedClassPointers";
-        margv[++margc] = [NSString stringWithFormat:@"-Djava.library.path=%@", nativePath].UTF8String;
-        margv[++margc] = [NSString stringWithFormat:@"-Djna.boot.library.path=%@", native26Path].UTF8String;
-        margv[++margc] = "-Djna.nosys=true";
-        margv[++margc] = "-Djna.noclasspath=true";
-        margv[++margc] = "-Dorg.lwjgl.system.allocator=system";
-        margv[++margc] = "-Dorg.lwjgl.vulkan.explicitInit=true";
-        margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", native26Path].UTF8String;
+        [arguments addObject:@"--enable-native-access=ALL-UNNAMED"];
+        [arguments addObject:@"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"];
+        [arguments addObject:@"-XX:StackShadowPages=32"];
+        [arguments addObject:@"-XX:+MirrorMappedCodeCache"];
+        [arguments addObject:@"-XX:-UseCompressedClassPointers"];
+        [arguments addObject:[NSString stringWithFormat:@"-Djava.library.path=%@", nativePath]];
+        [arguments addObject:[NSString stringWithFormat:@"-Djna.boot.library.path=%@", native26Path]];
+        [arguments addObject:@"-Djna.nosys=true"];
+        [arguments addObject:@"-Djna.noclasspath=true"];
+        [arguments addObject:@"-Dorg.lwjgl.system.allocator=system"];
+        [arguments addObject:@"-Dorg.lwjgl.vulkan.explicitInit=true"];
+        [arguments addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.vulkan.libname=%@", vulkanShimPath]];
+        [arguments addObject:[NSString stringWithFormat:@"-Draylauncher.vulkanShim=%@", vulkanShimPath]];
+        // Keep the app JNI directory on java.library.path and give LWJGL its dedicated runtime directory.
+        [arguments addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", native26Path]];
+        [arguments addObject:@"-Dorg.lwjgl.util.Debug=true"];
+        [arguments addObject:@"-Dorg.lwjgl.util.DebugLoader=true"];
+        [arguments addObject:@"-Xlog:library=debug"];
         NSDictionary<NSString *, NSString *> *providers = @{
             @"org.lwjgl.libname": @"liblwjgl.dylib",
-            @"org.lwjgl.vulkan.libname": @"libMoltenVK.dylib",
             @"org.lwjgl.sdl.libname": @"libSDL3.dylib",
             @"org.lwjgl.openal.libname": @"libopenal.dylib",
             @"org.lwjgl.freetype.libname": @"libfreetype.dylib",
@@ -467,17 +482,15 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         };
         for (NSString *key in providers) {
             NSString *library = [native26Path stringByAppendingPathComponent:providers[key]];
-            margv[++margc] = [NSString stringWithFormat:@"-D%@=%@", key, library].UTF8String;
+            [arguments addObject:[NSString stringWithFormat:@"-D%@=%@", key, library]];
         }
-        margv[++margc] = [NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%@/libmobileglues.dylib", frameworksPath].UTF8String;
+        [arguments addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.opengl.libname=%@/libmobileglues.dylib", frameworksPath]];
         NSLog(@"[AmethystM0a] launcher iOS=%@ Java=%@ JIT=%d MirrorMappedCodeCache=1 get-task-allow=%d increased-memory-limit=%d extended-virtual-addressing=%d",
               NSProcessInfo.processInfo.operatingSystemVersionString, javaHome, isJITEnabled(true),
               getEntitlementValue(@"get-task-allow"),
               getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit"),
               getEntitlementValue(@"com.apple.developer.kernel.extended-virtual-addressing"));
     }
-    NSLog(@"[Init] Found JLI lib");
-
     NSString *classpath = [NSString stringWithFormat:@"%@/*", librariesPath];
     if (minecraft26) {
         NSMutableArray<NSString *> *jars = [NSMutableArray array];
@@ -495,22 +508,49 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     if (launchJar) {
         classpath = [classpath stringByAppendingFormat:@":%@", launchTarget];
     }
-    margv[++margc] = "-cp";
-    margv[++margc] = classpath.UTF8String;
-    margv[++margc] = "net.kdt.pojavlaunch.PojavLauncher";
+    [arguments addObject:@"-cp"];
+    [arguments addObject:classpath];
+    [arguments addObject:@"net.kdt.pojavlaunch.PojavLauncher"];
 
-    if (launchJar) {
-        margv[++margc] = "-jar";
-    } else {
-        margv[++margc] = username.UTF8String;
+    NSString *entryPoint = launchJar ? @"-jar" : username;
+    NSString *entryTarget = launchJar ? launchTarget : launchTarget[@"id"];
+    if (!entryPoint || !entryTarget) {
+        UIKit_returnToSplitView();
+        showDialog(localize(@"Error", nil), @"Missing the JVM launch target or Minecraft account.");
+        return 1;
     }
+    [arguments addObject:entryPoint];
+    [arguments addObject:entryTarget];
 
-    if ([launchTarget isKindOfClass:NSDictionary.class]) {
-        margv[++margc] = [launchTarget[@"id"] UTF8String];
-    } else {
-        margv[++margc] = [launchTarget UTF8String];
+    const char *margv[1000];
+    const NSUInteger capacity = sizeof(margv) / sizeof(margv[0]);
+    if (arguments.count >= capacity) {
+        NSLog(@"[JavaLauncher] Refused %lu JVM arguments (limit %lu)",
+              (unsigned long)arguments.count, (unsigned long)(capacity - 1));
+        UIKit_returnToSplitView();
+        showDialog(localize(@"Error", nil), @"Too many JVM arguments. Reduce the custom JVM flags and try again.");
+        return 1;
     }
-    //margv[++margc] = "ghidra.GhidraRun";
+    int margc = (int)arguments.count;
+    for (int i = 0; i < margc; i++) {
+        margv[i] = arguments[i].UTF8String;
+        if (!margv[i]) {
+            UIKit_returnToSplitView();
+            showDialog(localize(@"Error", nil), @"A JVM argument could not be encoded as UTF-8.");
+            return 1;
+        }
+    }
+    margv[margc] = NULL;
+
+    NSString *jliPath = isJava8 ? java8JLIPath : [javaHome stringByAppendingPathComponent:@"lib/libjli.dylib"];
+    void *libjli = dlopen(jliPath.fileSystemRepresentation, RTLD_GLOBAL);
+    if (!libjli) {
+        const char *error = dlerror();
+        NSLog(@"[Init] JLI lib = NULL: %s", error);
+        UIKit_returnToSplitView();
+        showDialog(localize(@"Error", nil), @(error));
+        return 1;
+    }
 
     pJLI_Launch = (JLI_Launch_func *)dlsym(libjli, "JLI_Launch");
 
@@ -532,7 +572,7 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     // Free split VC
     tmpRootVC = nil;
 
-    return pJLI_Launch(++margc, margv,
+    return pJLI_Launch(margc, margv,
                    0, NULL, // sizeof(const_jargs) / sizeof(char *), const_jargs,
                    0, NULL, // sizeof(const_appclasspath) / sizeof(char *), const_appclasspath,
                    // These values are ignored in Java 17, so keep it anyways
@@ -542,4 +582,17 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
                    "java", "openjdk",
                    /* (const_jargs != NULL) ? JNI_TRUE : */ JNI_FALSE,
                    JNI_TRUE, JNI_FALSE, JNI_TRUE);
+}
+
+int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion) {
+    if (atomic_flag_test_and_set_explicit(&jvmLaunchInProgress, memory_order_acquire)) {
+        NSLog(@"[JavaLauncher] A JVM launch is already in progress");
+        return 1;
+    }
+    atomic_store_explicit(&javaGUILaunchActive, [launchTarget isKindOfClass:NSString.class], memory_order_release);
+    int status = launchJVMInternal(username, launchTarget, width, height, minVersion);
+    atomic_store_explicit(&minecraft26RuntimeActive, false, memory_order_release);
+    atomic_store_explicit(&javaGUILaunchActive, false, memory_order_release);
+    atomic_flag_clear_explicit(&jvmLaunchInProgress, memory_order_release);
+    return status;
 }

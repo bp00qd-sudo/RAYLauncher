@@ -87,6 +87,10 @@ struct Half4 {
     __fp16 r, g, b, a;
 };
 
+struct UNorm8x4 {
+    uint8_t r, g, b, a;
+};
+
 static id<MTLTexture> Chart(Probe &probe, Extent size, MTLPixelFormat format, MTLTextureUsage usage) {
     id<MTLTexture> texture = Texture(probe, size, format, usage, MTLStorageModeShared);
     if (!texture) {
@@ -382,7 +386,7 @@ using TemporalEncoder = void (^)(id<MTL4CommandBuffer>, id<MTLTexture>, BOOL);
 
 static bool RunTemporalFrames(Probe &probe, Extent input, Extent output, NSString *name,
     id<MTLFXFrameInterpolatableScaler> scaler, const TemporalTextures &textures,
-    NSArray<id<MTLTexture>> *extra, TemporalEncoder encode, bool tryInterpolation, bool &interpolation) {
+    NSArray<id<MTLTexture>> *extra, TemporalEncoder encode, bool *interpolation) {
     if (!CanRun(probe) || !textures.color || !textures.depth || !textures.motion || !textures.previous ||
         !textures.current || !textures.next) {
         return Check(name, false, @"texture allocation or initialization failed");
@@ -391,7 +395,7 @@ static bool RunTemporalFrames(Probe &probe, Extent input, Extent output, NSStrin
     NSArray<id<MTLTexture>> *inputs = [@[textures.color, textures.depth, textures.motion]
         arrayByAddingObjectsFromArray:extra];
     NSString *interpolationName = [@"interpolator with " stringByAppendingString:name];
-    id<MTL4FXFrameInterpolator> effect = tryInterpolation ?
+    id<MTL4FXFrameInterpolator> effect = interpolation ?
         MakeInterpolator(probe, input, output, interpolationName, scaler, textures) : nil;
     bool interpolationPassed = false;
     for (NSUInteger i = 0; i < 3; ++i) {
@@ -415,14 +419,14 @@ static bool RunTemporalFrames(Probe &probe, Extent input, Extent output, NSStrin
     if (!VerifyChart(probe, name, textures.next)) {
         return false;
     }
-    if (tryInterpolation) {
-        interpolation = interpolationPassed;
+    if (interpolation) {
+        *interpolation = interpolationPassed;
     }
     return true;
 }
 
 static bool RunTemporal(Probe &probe, Extent input, Extent output, MTLPixelFormat depthFormat,
-    NSString *name, bool tryInterpolation, bool &interpolation) {
+    NSString *name, bool &interpolation) {
     MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
     desc.inputWidth = input.width;
     desc.inputHeight = input.height;
@@ -455,7 +459,7 @@ static bool RunTemporal(Probe &probe, Extent input, Extent output, MTLPixelForma
             scaler.outputTexture = target;
             scaler.reset = reset;
             [scaler encodeToCommandBuffer:buffer];
-        }, tryInterpolation, interpolation);
+        }, &interpolation);
 }
 
 static simd_float4x4 Projection(Extent input) {
@@ -468,7 +472,7 @@ static simd_float4x4 Projection(Extent input) {
 }
 
 static bool RunDenoised(Probe &probe, Extent input, Extent output, MTLPixelFormat depthFormat,
-    NSString *name, bool tryInterpolation, bool &interpolation) {
+    MTLPixelFormat materialFormat, NSString *name, bool *interpolation) {
     MTLFXTemporalDenoisedScalerDescriptor *desc = [MTLFXTemporalDenoisedScalerDescriptor new];
     desc.inputWidth = input.width;
     desc.inputHeight = input.height;
@@ -478,9 +482,9 @@ static bool RunDenoised(Probe &probe, Extent input, Extent output, MTLPixelForma
     desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
     desc.motionTextureFormat = MTLPixelFormatRG16Float;
     desc.depthTextureFormat = depthFormat;
-    desc.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
-    desc.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
-    desc.normalTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.diffuseAlbedoTextureFormat = materialFormat;
+    desc.specularAlbedoTextureFormat = materialFormat;
+    desc.normalTextureFormat = materialFormat;
     desc.roughnessTextureFormat = MTLPixelFormatR16Float;
     desc.requiresSynchronousInitialization = YES;
     id<MTL4FXTemporalDenoisedScaler> scaler = [desc newTemporalDenoisedScalerWithDevice:probe.device compiler:probe.compiler];
@@ -493,10 +497,20 @@ static bool RunDenoised(Probe &probe, Extent input, Extent output, MTLPixelForma
         return false;
     }
     const id<MTLTexture> diffuse = Chart(probe, input, desc.diffuseAlbedoTextureFormat, scaler.diffuseAlbedoTextureUsage);
-    const id<MTLTexture> specular = ConstantTexture(probe, input, desc.specularAlbedoTextureFormat,
-                                                   scaler.specularAlbedoTextureUsage, Half4{0, 0, 0, 1});
-    const id<MTLTexture> normal = ConstantTexture(probe, input, desc.normalTextureFormat,
-                                                 scaler.normalTextureUsage, Half4{0, 0, 1, 0});
+    id<MTLTexture> specular;
+    id<MTLTexture> normal;
+    if (materialFormat == MTLPixelFormatRGBA8Unorm) {
+        specular = ConstantTexture(probe, input, materialFormat, scaler.specularAlbedoTextureUsage,
+                                   UNorm8x4{0, 0, 0, 255});
+        // The synthetic chart uses +Z, which is representable in either format.
+        normal = ConstantTexture(probe, input, materialFormat, scaler.normalTextureUsage,
+                                 UNorm8x4{0, 0, 255, 0});
+    } else {
+        specular = ConstantTexture(probe, input, materialFormat, scaler.specularAlbedoTextureUsage,
+                                   Half4{0, 0, 0, 1});
+        normal = ConstantTexture(probe, input, materialFormat, scaler.normalTextureUsage,
+                                 Half4{0, 0, 1, 0});
+    }
     const __fp16 roughnessValue = 1.0f;
     const id<MTLTexture> roughness = ConstantTexture(probe, input, desc.roughnessTextureFormat,
                                                     scaler.roughnessTextureUsage, roughnessValue);
@@ -523,7 +537,7 @@ static bool RunDenoised(Probe &probe, Extent input, Extent output, MTLPixelForma
             scaler.outputTexture = target;
             scaler.shouldResetHistory = reset;
             [scaler encodeToCommandBuffer:buffer];
-        }, tryInterpolation, interpolation);
+        }, interpolation);
 }
 
 struct TemporalResults {
@@ -561,10 +575,12 @@ static TemporalResults TemporalCandidates(Probe &probe, Extent input, Extent out
                 break;
             }
             NSString *name = [NSString stringWithFormat:@"%@ %lux %@", kind, (unsigned long)factor, depth.label];
+            bool interpolationPassed = false;
             const bool passed = denoised ?
-                RunDenoised(probe, input, output, depth.format, name, !result.interpolator, result.interpolator) :
-                RunTemporal(probe, input, output, depth.format, name, !result.interpolator, result.interpolator);
+                RunDenoised(probe, input, output, depth.format, MTLPixelFormatRGBA16Float, name, &interpolationPassed) :
+                RunTemporal(probe, input, output, depth.format, name, interpolationPassed);
             result.scaler |= passed;
+            result.interpolator |= interpolationPassed;
         }
     }
     return result;
@@ -602,6 +618,12 @@ int AmethystRunMetalFXProbe(void) {
         }
         if (CanRun(probe)) {
             denoised = TemporalCandidates(probe, kInput2x, output2x, 2, true);
+        }
+        if (CanRun(probe) && [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:probe.device]) {
+            @autoreleasepool {
+                RunDenoised(probe, kInput2x, output2x, MTLPixelFormatDepth32Float, MTLPixelFormatRGBA8Unorm,
+                            @"denoised 2x Depth32Float RGBA8Unorm materials", nullptr);
+            }
         }
         if (CanRun(probe)) {
             RunSpatial(probe, kInput3x, output3x, 3, false);

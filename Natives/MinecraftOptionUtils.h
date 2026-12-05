@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)setupOptionsAtGameDir:(NSString *)gameDir
                 windowWidth:(int)width
                windowHeight:(int)height
+           framebufferWidth:(int)framebufferWidth
+          framebufferHeight:(int)framebufferHeight
                 preferVulkan:(BOOL)preferVulkan
                         error:(NSError **)error;
 + (instancetype)sharedInstance;

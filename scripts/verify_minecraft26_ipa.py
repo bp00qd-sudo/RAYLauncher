@@ -36,6 +36,12 @@ NATIVE_SYMBOLS = {
     "libshaderc.dylib": ("shaderc_compile_into_spv", "shaderc_compile_options_set_include_callbacks"),
     "libspirv-cross.dylib": ("spvc_context_create", "spvc_compiler_compile"),
     "libMoltenVK.dylib": ("vkGetInstanceProcAddr", "vkExportMetalObjectsEXT"),
+    "libRAYVulkan.dylib": (
+        "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+        "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkQueuePresentKHR",
+        "vkQueueWaitIdle", "vkDeviceWaitIdle", "RAYVulkanInitialize", "RAYVulkanSetActive", "RAYVulkanEnterBackground",
+        "Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive", "Java_net_kdt_pojavlaunch_SceneGate_awaitForeground",
+    ),
     "libamethyst_metal4.dylib": ("Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor",),
 }
 
@@ -99,7 +105,8 @@ def verify_dylib(path, bundle_dir=""):
     required = {"_" + name for name in NATIVE_SYMBOLS[path.name]}
     require(required <= symbols, f"{path.name}: missing symbols {sorted(required - symbols)}")
     install_name = tool("xcrun", "otool", "-D", path).splitlines()[1].strip()
-    require(install_name == f"@rpath/{path.name}", f"{path.name}: unexpected install name {install_name}")
+    expected_install_name = "@rpath/MoltenVK.framework/MoltenVK" if official else f"@rpath/{path.name}"
+    require(install_name == expected_install_name, f"{path.name}: unexpected install name {install_name}")
     load_commands = tool("xcrun", "otool", "-L", path).splitlines()
     if path.name == "libjnidispatch.dylib":
         require(f"current version {JNA_NATIVE_VERSION})" in load_commands[1],
@@ -122,6 +129,10 @@ def verify_ipa(ipa, runtime):
     require(len(manifests) == 1, "Expected one launcher app in the IPA")
     info_path = manifests[0]
     info = plistlib.loads(ipa.read(info_path))
+    supports_game_mode = info.get("LSSupportsGameMode")
+    require(supports_game_mode is True, "Development IPA must declare LSSupportsGameMode as true")
+    require(info.get("UIFileSharingEnabled") is True and info.get("LSSupportsOpeningDocumentsInPlace") is True,
+            "Development IPA must expose Documents logs in Files")
     app = info_path.removesuffix("Info.plist")
     java_dir = f"{app}libs/minecraft26/"
     native_dir = f"{app}Frameworks/minecraft26/"
@@ -186,6 +197,7 @@ def verify_ipa(ipa, runtime):
     return {
         "bundleIdentifier": info["CFBundleIdentifier"],
         "minimumOS": info["MinimumOSVersion"],
+        "supportsGameMode": supports_game_mode,
         "executable": executable_build,
         "packagingEntitlements": entitlements,
         "javaRuntime": JAVA_RUNTIME,

@@ -34,10 +34,22 @@ gradle -p metal4/fabric check build
 
 同日，`6dd00b1a` 在同一设备上进入原版主菜单，触控未能操作菜单。后续构建统一使用 SDL 的逻辑坐标处理窗口尺寸与菜单点击，并保留 Metal 图层的原始像素尺寸。复测全分辨率横屏时，检查 SDL 窗口为 `852×393` 点，Vulkan 交换链为 `2556×1179` 像素。停留在主菜单时，日志应停止重复创建同尺寸交换链。
 
+`222615b` 在同一设备上恢复了触控并进入原版单人世界。Fabric Loader `0.19.5` 与固定版本的 Fabric API、Sodium 也通过世界渲染检查。加入 Vitrail 后，Vulkan、JNI 和 Sodium 仍正常运行。首帧诊断记录为 `noPackWanted=false`、`drawingPack=false` 和 `effectiveOit=false`，崩溃报告记录当时的游戏透明设置为 `shader`。光影关闭时的组合验收需在进入世界前应用两项设置，再采集新一轮首帧日志。
+
+同日 `041031Z` 的 `222615b` 真机复测记录了 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。JNI ABI 检查通过，Minecraft 26.3 以 Vulkan 和 MoltenVK 1.4.2 渲染单人世界，Sodium 初始化后报告 57 个可见区块。该结果覆盖 iOS 27.3 上光影关闭时的世界渲染。
+
+同一构建的后台复现日志显示，单人世界已经存档并暂停，随后 `vkAcquireNextImageKHR` 提交的 Metal 命令因后台 GPU 权限被拒绝，MoltenVK 报 `VK_ERROR_DEVICE_LOST`，渲染线程退出。修复需在场景失去活跃状态时停止开启新帧，确认已提交的 GPU 工作进入调度后再进入后台，并在场景重新活跃后恢复渲染。涉及 UIKit 调用的渲染线程收尾需要避免与主线程互相等待。真机复测需覆盖世界内快速切换和加载期间切换。 [Apple Metal 后台处理](https://developer.apple.com/documentation/metal/preparing-your-metal-app-to-run-in-the-background)
+
+整改版使用官方 MoltenVK 1.4.2 和独立的 Vulkan Shim。场景失活时关闭 Vulkan 入口，Java 客户端在 `runTick` 和 `renderFrame` 停驻，私有单人服务器继续执行已有的暂停存档路径。进入后台时，启动器最多等待 80 ms，检查已进入驱动的同步 Vulkan 调用是否返回。该日志记录 Vulkan 调用排空，Metal 调度仍需真机验证。回到前台后先更新 SDL 尺寸与焦点，再恢复渲染。日志若显示 `restart required`，需要从应用切换器关闭 Amethyst 后重新打开。
+
+同日 `041450Z` 的 `222615b` 日志记录了在世界内启用 Complementary Unbound r5.9。Vulkan／MoltenVK 1.4.2 绘制了光影包的地形、实体、阴影和全屏合成。Vitrail 记录 `2556×1179` 的 10 个颜色目标占 202 MiB，`final` 前有 7 个全屏 pass。截图确认 `Low`、零个手动覆盖选项。Metal HUD 样本显示 28.17 FPS、GPU 35.26 ms、片元 GPU 30.02 ms，热状态为 `Serious`，并提示合并使用相似附件的渲染 pass。
+
+同日 `042232Z` 重启复测载入了此前启用的 Complementary Unbound r5.9。首帧诊断记录为 Vulkan／MoltenVK 1.4.2、`noPackWanted=false`、`drawingPack=true` 和 `effectiveOit=false`，Sodium 报告 118 个可见区块。iOS 27.3 的光影绘制预检通过。热机 P95、半分辨率空间超分及 iOS 26 验收待测。
+
 1. **原版 26.3。** 创建干净实例。启动器会在启动时把 `preferredGraphicsBackend:"vulkan"` 写入实例的 `options.txt`。进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
 2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。
 3. **Sodium。** 加入 Fabric API `0.166.2+26.3` 和 Sodium `0.9.2+mc26.3`。在地形可见的世界移动并等待加载，日志应有 `Sodium world state (initialized=true, visibleChunks=…)`，其中可见区块数大于零。
-4. **Vitrail 旁路。** 在同一模组组上加入 Vitrail `0.13.0-beta` 的 26.3 构建。以 Vitrail 界面关闭光影，确认 `vitrail/pack.txt` 的 `enabled=false`。如果此前选过光影包，记录文件中的选包行，关闭并重开后选包应保留。打开游戏的顺序无关透明选项后进世界，日志应有 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。
+4. **Vitrail 旁路。** 在同一模组组上加入 Vitrail `0.13.0-beta` 的 26.3 构建。在标题画面打开 Vitrail，切到「光影：已禁用」并应用，确认 `vitrail/pack.txt` 的 `enabled=false`。如果此前选过光影包，记录文件中的选包行，关闭并重开后选包应保留。在视频设置的 Quality 页开启「改进透明显示」并应用，再进入世界。首帧日志应有 `noPackWanted=true`、`drawingPack=false` 和 `effectiveOit=true`。
 5. **Complementary 预检。** 在复制的实例中，从 Modrinth 下载并导入原版 Complementary Unbound r5.9 ZIP。用 `baseline.json` 的哈希核对 ZIP。选 `LOW`，在 Vitrail 界面开启光影后重新进世界，收集实际 Vulkan 日志、`drawingPack=true` 和画面。记录编译失败或回退原因。 [Complementary Unbound r5.9](https://modrinth.com/shader/complementary-unbound/version/w6dISYOd)
 
 验收时打开启动器设置中的「检查游戏完整性」。`baseline.json` 包含 Fabric、Sodium、Vitrail 和 Complementary 的下载地址与摘要。报告同时保存启动器和游戏日志，并注明测试的系统版本。iOS 27.3 的结果单独记录，iOS 26 目标仍需在该系统上运行。

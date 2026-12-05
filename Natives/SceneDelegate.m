@@ -1,4 +1,5 @@
 #import "SceneDelegate.h"
+#import "JavaLauncher.h"
 #import "PLProfiles.h"
 #import "ShaderPackImporter.h"
 #import "ios_uikit_bridge.h"
@@ -7,6 +8,7 @@
 extern UIWindow *mainWindow;
 
 @interface SceneDelegate ()
+@property(nonatomic) BOOL reportedVulkanRestart;
 - (void)importShaderPackURLs:(NSSet<UIOpenURLContext *> *)contexts;
 @end
 
@@ -54,15 +56,16 @@ extern UIWindow *mainWindow;
 
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
-    // Called when the scene has moved from an inactive state to an active state.
-    RAYSDLSetFocus(YES);
+    if (!RAYMinecraft26SetSceneActive(YES) && !self.reportedVulkanRestart) {
+        self.reportedVulkanRestart = YES;
+        showDialog(@"Vulkan restart required",
+                   @"Rendering could not be suspended safely. Close Amethyst in the app switcher and reopen it.");
+    }
 }
 
 
 - (void)sceneWillResignActive:(UIScene *)scene {
-    // Called when the scene will move from an active state to an inactive state.
-    if (getenv("AME_MINECRAFT26")) CallbackBridge_pauseGameIfNeed();
-    RAYSDLSetFocus(NO);
+    RAYMinecraft26SetSceneActive(NO);
 }
 
 
@@ -76,7 +79,11 @@ extern UIWindow *mainWindow;
     // Called as the scene transitions from the foreground to the background.
     // Use this method to save data, release shared resources, and store enough scene-specific state information
     // to restore the scene back to its current state.
-    if (!getenv("AME_MINECRAFT26")) CallbackBridge_pauseGameIfNeed();
+    if (RAYMinecraft26RuntimeIsActive()) {
+        RAYMinecraft26EnterBackground();
+    } else {
+        CallbackBridge_pauseGameIfNeed();
+    }
 }
 
 @end

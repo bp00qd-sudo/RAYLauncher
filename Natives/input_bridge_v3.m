@@ -33,6 +33,8 @@ static void (*sdlText)(const char *);
 static void (*sdlMouseMotion)(bool, float, float);
 static void (*sdlMouseButton)(int, bool);
 static void (*sdlMouseWheel)(float, float);
+static bool (*vulkanSetActive)(bool);
+static void (*vulkanEnterBackground)(void);
 
 static void RAYSDLGrabChanged(bool grabbed) {
     if (isGrabbing != grabbed) {
@@ -71,17 +73,53 @@ BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error) {
         *error = @"The bundled SDL is missing the RAYLauncher UIKit bridge.";
         return NO;
     }
-    mainReady();
+    NSString *runtimeDirectory = libraryPath.stringByDeletingLastPathComponent;
+    NSString *shimPath = [runtimeDirectory stringByAppendingPathComponent:@"libRAYVulkan.dylib"];
+    NSString *driverPath = [runtimeDirectory stringByAppendingPathComponent:@"libMoltenVK.dylib"];
+    void *shim = dlopen(shimPath.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
+    if (!shim) {
+        *error = [NSString stringWithFormat:@"Could not load the Vulkan shim: %s", dlerror()];
+        return NO;
+    }
+    bool (*initializeVulkan)(const char *) = dlsym(shim, "RAYVulkanInitialize");
+    bool (*setActive)(bool) = dlsym(shim, "RAYVulkanSetActive");
+    void (*enterBackground)(void) = dlsym(shim, "RAYVulkanEnterBackground");
+    if (!initializeVulkan || !setActive || !enterBackground || !initializeVulkan(driverPath.fileSystemRepresentation)) {
+        *error = @"Could not initialize the bundled Vulkan shim and MoltenVK.";
+        return NO;
+    }
+    vulkanSetActive = setActive;
+    vulkanEnterBackground = enterBackground;
+    if (!vulkanSetActive(view.window.windowScene.activationState == UISceneActivationStateForegroundActive)) {
+        *error = @"Reopen the launcher to restart Vulkan after a background timeout.";
+        return NO;
+    }
+
     attach((__bridge void *)view, RAYSDLGrabChanged);
+    mainReady();
     return YES;
 }
 
-void RAYSDLSetFocus(BOOL active) {
-    if (getenv("AME_MINECRAFT26") && sdlFocus) sdlFocus(active);
+BOOL RAYMinecraft26SetSceneActive(BOOL active) {
+    if (!RAYMinecraft26RuntimeIsActive() || !vulkanSetActive) return YES;
+    if (active) {
+        sdlResize();
+        sdlFocus(true);
+    } else {
+        vulkanSetActive(false);
+        CallbackBridge_pauseGameIfNeed();
+        sdlFocus(false);
+        return YES;
+    }
+    return vulkanSetActive(true);
+}
+
+void RAYMinecraft26EnterBackground(void) {
+    if (RAYMinecraft26RuntimeIsActive() && vulkanEnterBackground) vulkanEnterBackground();
 }
 
 BOOL RAYSDLSubmitText(NSString *text) {
-    if (!getenv("AME_MINECRAFT26") || !sdlText) return NO;
+    if (!RAYMinecraft26RuntimeIsActive() || !sdlText) return NO;
     if (text.length && [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound) {
         sdlText(text.UTF8String);
     }
@@ -349,7 +387,7 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     (*runtimeJavaVMPtr)->GetEnv(runtimeJavaVMPtr, (void **)&env, JNI_VERSION_1_4);
     registerOpenHandler(env);
     runtimeJNIEnvPtr = env;
-    if (!getenv("AME_SKIP_JNI_GLFW") && !getenv("AME_MINECRAFT26")) {
+    if (!RAYJavaGUILaunchIsActive() && !RAYMinecraft26RuntimeIsActive()) {
         JNI_OnLoadGLFW();
     }
 
@@ -591,7 +629,7 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorEnter(
 }
 */
 void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         void (^sendMotion)(void) = ^{
             GameSurfaceView *view = SurfaceViewController.surface;
             BOOL relative = event == ACTION_MOVE_MOTION && isGrabbing;
@@ -667,7 +705,7 @@ char getKeyModifiers(int key, int action) {
 }
 
 void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         void (^sendKey)(void) = ^{
             if (sdlKey) sdlKey(key == 0 ? scancode : RAYSDLScancode(key), action != 0);
         };
@@ -697,7 +735,7 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
 }
 
 void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         static const int sdlButtons[] = {1, 3, 2, 4, 5};
         if (sdlMouseButton && button >= 0 && button < (int)(sizeof(sdlButtons) / sizeof(sdlButtons[0]))) {
             void (^sendButton)(void) = ^{
@@ -727,7 +765,7 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
 void CallbackBridge_nativeSendScreenSize(int width, int height) {
     windowWidth = width;
     windowHeight = height;
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         if (sdlResize) sdlResize();
         return;
     }
@@ -753,7 +791,7 @@ void CallbackBridge_nativeSendScreenSize(int width, int height) {
 }
 
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset) {
-    if (getenv("AME_MINECRAFT26")) {
+    if (RAYMinecraft26RuntimeIsActive()) {
         void (^sendScroll)(void) = ^{
             if (sdlMouseWheel) sdlMouseWheel(xoffset, yoffset);
         };

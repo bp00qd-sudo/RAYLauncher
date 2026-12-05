@@ -125,7 +125,7 @@ RUNTIME_JAVA_MODULES = {
 PACKAGED_NATIVE = {
     "liblwjgl.dylib", "liblwjgl_opengl.dylib", "liblwjgl_stb.dylib", "liblwjgl_vma.dylib",
     "libSDL3.dylib", "libopenal.dylib", "libfreetype.dylib", "libshaderc.dylib",
-    "libspirv-cross.dylib", "libMoltenVK.dylib", "libjnidispatch.dylib",
+    "libspirv-cross.dylib", "libMoltenVK.dylib", "libRAYVulkan.dylib", "libjnidispatch.dylib",
 }
 
 
