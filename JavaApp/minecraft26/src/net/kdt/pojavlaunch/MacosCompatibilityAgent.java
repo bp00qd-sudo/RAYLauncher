@@ -71,7 +71,7 @@ public final class MacosCompatibilityAgent implements ClassFileTransformer {
             System.out.println("[RAYLauncher] Private integrated server can save and pause while the render thread is parked");
             return patched;
         }
-        if (LWJGL_OPENGL.equals(className)) {
+        if (LWJGL_OPENGL.equals(className) && Boolean.getBoolean("raylauncher.traceOpenGL")) {
             return patch(loader, classBytes, ClassTransform.transformingMethodBodies(
                     method -> matches(method, "<clinit>", "()V"), new CodeTransform() {
                         @Override

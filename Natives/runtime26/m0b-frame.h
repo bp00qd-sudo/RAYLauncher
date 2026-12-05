@@ -1,0 +1,38 @@
+#ifndef RAY_M0B_FRAME_H
+#define RAY_M0B_FRAME_H
+
+#include <stdbool.h>
+#include <vulkan/vulkan_core.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RAYM0bFrameTicket {
+    uint64_t id;
+    VkImage color;
+    VkImage depth;
+    VkSemaphore ready;
+    VkSemaphore released;
+    uint64_t depthDoneValue;
+    uint64_t readyValue;
+    uint64_t waitReleaseValue;
+    bool initialize;
+} RAYM0bFrameTicket;
+
+bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device,
+                      PFN_vkGetDeviceProcAddr getDeviceProcAddr,
+                      PFN_vkGetPhysicalDeviceMemoryProperties getMemoryProperties,
+                      uint32_t mode, uint64_t generation, VkFormat colorFormat, VkFormat depthFormat,
+                      uint32_t width, uint32_t height, RAYM0bFrameTicket *out);
+void RAYM0bFrameAbort(uint64_t id, bool recordingDiscarded);
+void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result,
+                              bool allowMetal, uint64_t activeGeneration);
+bool RAYM0bFrameDrainComplete(void);
+bool RAYM0bFrameRetireDevice(VkDevice device);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

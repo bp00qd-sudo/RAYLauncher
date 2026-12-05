@@ -1,16 +1,43 @@
 package dev.amethyst.metal4.mixin;
 
+import dev.amethyst.metal4.M0bFrame;
 import dev.amethyst.metal4.Metal4Diagnostics;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.state.GameRenderState;
+import org.joml.Matrix4f;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = GameRenderer.class, remap = false)
 public class GameRendererMixin {
+    @Shadow @Final private GameRenderState gameRenderState;
+
+    @Inject(method = "renderLevel()V", at = @At("HEAD"), require = 0)
+    private void amethyst$beginWorldFrame(CallbackInfo callback) {
+        M0bFrame.beginWorldFrame(gameRenderState.levelRenderState.cameraRenderState.isPanoramicMode);
+    }
+
+    @ModifyArg(method = "renderLevel()V", require = 0, index = 0, at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/client/renderer/ProjectionMatrixBuffer;getBuffer(Lorg/joml/Matrix4f;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"))
+    private Matrix4f amethyst$recordProjection(Matrix4f projection) {
+        M0bFrame.recordProjection(projection);
+        return projection;
+    }
+
+    @Inject(method = "renderLevel()V", require = 0, at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/client/renderer/GameRenderer;render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V"))
+    private void amethyst$captureWorldColor(CallbackInfo callback) {
+        M0bFrame.captureColor(((GameRenderer) (Object) this).mainRenderTarget());
+    }
+
     @Inject(method = "renderLevel()V", at = @At("TAIL"), require = 0)
     private void amethyst$onWorldRendered(CallbackInfo callback) {
+        M0bFrame.endWorldFrame();
         Metal4Diagnostics.onWorldRendered();
     }
 }

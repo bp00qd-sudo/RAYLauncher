@@ -448,6 +448,12 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
 
     appendCustomJvmFlags(arguments);
     if (minecraft26) {
+        NSString *m0bArgument = @"-Dray.m0b=";
+        NSString *m0bMode = @"off";
+        for (NSString *argument in arguments) {
+            if ([argument hasPrefix:m0bArgument]) m0bMode = [argument substringFromIndex:m0bArgument.length];
+        }
+        RAYMinecraft26ConfigureM0b(m0bMode);
         [arguments addObject:@"--enable-native-access=ALL-UNNAMED"];
         [arguments addObject:@"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"];
         [arguments addObject:@"-XX:StackShadowPages=32"];
@@ -463,9 +469,12 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
         [arguments addObject:[NSString stringWithFormat:@"-Draylauncher.vulkanShim=%@", vulkanShimPath]];
         // Keep the app JNI directory on java.library.path and give LWJGL its dedicated runtime directory.
         [arguments addObject:[NSString stringWithFormat:@"-Dorg.lwjgl.librarypath=%@", native26Path]];
-        [arguments addObject:@"-Dorg.lwjgl.util.Debug=true"];
-        [arguments addObject:@"-Dorg.lwjgl.util.DebugLoader=true"];
-        [arguments addObject:@"-Xlog:library=debug"];
+        if (getPrefBool(@"general.debug_logging")) {
+            [arguments addObject:@"-Dorg.lwjgl.util.Debug=true"];
+            [arguments addObject:@"-Dorg.lwjgl.util.DebugLoader=true"];
+            [arguments addObject:@"-Xlog:library=debug"];
+            [arguments addObject:@"-Draylauncher.traceOpenGL=true"];
+        }
         NSDictionary<NSString *, NSString *> *providers = @{
             @"org.lwjgl.libname": @"liblwjgl.dylib",
             @"org.lwjgl.sdl.libname": @"libSDL3.dylib",

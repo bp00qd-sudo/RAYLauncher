@@ -43,10 +43,15 @@ NATIVE_SYMBOLS = {
     "libRAYVulkan.dylib": (
         "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
         "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkQueuePresentKHR",
+        "vkCreateInstance", "vkDestroyInstance", "vkCreateDevice", "vkDestroyDevice",
         "vkQueueWaitIdle", "vkDeviceWaitIdle", "RAYVulkanInitialize", "RAYVulkanSetActive", "RAYVulkanEnterBackground",
+        "RAYVulkanWillResignActive", "RAYVulkanConfigureM0b", "RAYVulkanM0bBegin", "RAYVulkanM0bAbort",
         "Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive", "Java_net_kdt_pojavlaunch_SceneGate_awaitForeground",
     ),
-    "libamethyst_metal4.dylib": ("Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor",),
+    "libamethyst_metal4.dylib": (
+        "Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor", "Java_dev_amethyst_metal4_M0bFrame_nativeOpen",
+        "Java_dev_amethyst_metal4_M0bFrame_nativeBegin", "Java_dev_amethyst_metal4_M0bFrame_nativeAbort",
+    ),
 }
 
 
@@ -186,6 +191,8 @@ def verify_ipa(ipa, runtime, metal4):
                 "Bundle and launcher deployment versions differ")
         entitlements = plistlib.loads(tool("ldid", "-e", executable).encode())
         require(entitlements.get("get-task-allow") is True, "Development IPA lacks get-task-allow")
+        require(entitlements.get("com.apple.developer.kernel.increased-memory-limit") is True,
+                "Development IPA lacks increased-memory-limit")
         native_evidence = {}
         for name in sorted(PACKAGED_NATIVE):
             staged = runtime / "native" / name

@@ -44,7 +44,9 @@ gradle -p metal4/fabric check build
 
 同日 `041450Z` 的 `222615b` 日志记录了在世界内启用 Complementary Unbound r5.9。Vulkan／MoltenVK 1.4.2 绘制了光影包的地形、实体、阴影和全屏合成。Vitrail 记录 `2556×1179` 的 10 个颜色目标占 202 MiB，`final` 前有 7 个全屏 pass。截图确认 `Low`、零个手动覆盖选项。Metal HUD 样本显示 28.17 FPS、GPU 35.26 ms、片元 GPU 30.02 ms，热状态为 `Serious`，并提示合并使用相似附件的渲染 pass。
 
-同日 `042232Z` 重启复测载入了此前启用的 Complementary Unbound r5.9。首帧诊断记录为 Vulkan／MoltenVK 1.4.2、`noPackWanted=false`、`drawingPack=true` 和 `effectiveOit=false`，Sodium 报告 118 个可见区块。iOS 27.3 的光影绘制预检通过。热机 P95、半分辨率空间超分及 iOS 26 验收待测。
+同日 `042232Z` 重启复测载入了此前启用的 Complementary Unbound r5.9。首帧诊断记录为 Vulkan／MoltenVK 1.4.2、`noPackWanted=false`、`drawingPack=true` 和 `effectiveOit=false`，Sodium 报告 118 个可见区块。iOS 27.3 的光影绘制预检通过。热机 P95 与半分辨率空间超分待测。
+
+同日 `e51ade7` 在相同设备上完成原版、Complementary r5.9 和 OIT 开启时的单人世界切换回归。`065644Z` 记录 `effectiveOit=true`，以及后台存档、Vulkan 调用排空和前台交换链重建。`4d30186` 的 iOS 27.2 SDK 探针通过 MSL 4.1 预编译太阳阴影库与管线创建、MetalFX 五条必需 2× 路径，以及 Vulkan／Metal 两种提交模式。紧凑材质联合降噪 2× 的三帧 GPU 样本为 22.534、18.695、19.246 ms。
 
 1. **原版 26.3。** 创建干净实例。启动器会在启动时把 `preferredGraphicsBackend:"vulkan"` 写入实例的 `options.txt`。进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
 2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。
@@ -54,7 +56,13 @@ gradle -p metal4/fabric check build
 
 验收时打开启动器设置中的「检查游戏完整性」。`baseline.json` 包含 Fabric、Sodium、Vitrail 和 Complementary 的下载地址与摘要。报告同时保存启动器和游戏日志，并注明测试的 iOS 27 小版本和构建号。
 
-游戏内 Vulkan 帧发布、独占 Metal 呈现、Native MRT 与 Iris `final` 交接待实现。安全启动状态机的单元测试覆盖尝试残留、隔离规则和真实帧计数，实际游戏呈现与前后台事件仍待接入。
+## M0b 真实帧交接
+
+用 SideStore 覆盖安装同一构建的开发 IPA，并在 Fabric 实例的 `mods/` 中替换旧的 `amethyst-metal4-fabric` JAR。保持「渲染器」为自动，启用「改进透明显示」，禁用 Vitrail 光影。使用启动器的 JVM 参数选择 `-Dray.m0b=baseline`、`-Dray.m0b=pipeline` 或 `-Dray.m0b=wait`，每次切换后完全退出再启动。省略参数时沿用现有 Vulkan 路径。
+
+`baseline` 观察附件和后台排空。`pipeline` 和 `wait` 额外复制 OIT 前的世界深度和 3D HUD 前的世界颜色，分别用 GPU 事件等待和 CPU 等生产方完成两种方式交给 Metal 4。游戏由原 Vulkan 交换链呈现。采集日志记录实际格式、投影、颜色校验值、深度样本和槽位回收。测试时保留 `Documents/Logs` 中各模式的 `.log`，并附固定景物的截图。以同场景、同分辨率和相同 Metal HUD 状态在前台运行 `baseline` 与 `pipeline`，用 Metal trace 对照 GPU P95，日志中的 Metal-only P95 用于定位消费阶段。
+
+在 `pipeline` 下测试快速切换、锁屏、加载中切换和旋转。复核 Vulkan 队列已调度、原 present 和离屏采集均已完成，返回后能继续渲染、存档和触控。M1 的独占 Metal 呈现、后续 Native MRT、轻量阴影与 Iris `final` 使用各自的验收场景。
 
 ## MSL 4.1 真机对照
 

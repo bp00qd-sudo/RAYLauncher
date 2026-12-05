@@ -1,0 +1,248 @@
+package dev.amethyst.metal4;
+
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import com.mojang.renderpearl.backend.vulkan.VulkanConst;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
+import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
+import org.joml.Matrix4f;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkImageCopy;
+import org.lwjgl.vulkan.VkImageMemoryBarrier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.lang.reflect.Method;
+import java.util.Arrays;
+
+import static com.mojang.renderpearl.api.textures.GpuTexture.USAGE_COPY_SRC;
+import static org.lwjgl.vulkan.VK10.*;
+
+/** Records diagnostics into the game's Vulkan submission on the render thread. */
+public final class M0bFrame {
+    private static final Logger LOGGER = LoggerFactory.getLogger("amethyst-metal4");
+    private static final String MODE = System.getProperty("ray.m0b", "off");
+    private static final boolean BASELINE = MODE.equals("baseline");
+    private static final long ALL_COMMANDS = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
+    private static Method noPackWanted;
+    private static Method drawingPack;
+    private static boolean enabled;
+    private static boolean eligible;
+    private static boolean reachedDepth;
+    private static boolean loggedMissingDepth;
+    private static boolean loggedMissingColor;
+    private static boolean loggedCapture;
+    private static Matrix4f projection;
+    private static Frame frame;
+
+    private record Ticket(long id, long color, long depth, long ready, long release,
+                          long depthDoneValue, long readyValue, long waitReleaseValue, boolean initialize) {
+        static Ticket from(long[] values) {
+            if (values.length != 9) throw new IllegalStateException("Unexpected native frame ticket layout");
+            return new Ticket(values[0], values[1], values[2], values[3], values[4], values[5], values[6],
+                values[7], values[8] != 0);
+        }
+    }
+
+    private record Frame(Ticket ticket, VulkanCommandEncoder encoder, VulkanGpuTexture color,
+                         VulkanGpuTexture depth, int width, int height) {}
+
+    private M0bFrame() {}
+
+    static void initialize() {
+        if (!BASELINE && !MODE.equals("pipeline") && !MODE.equals("wait")) return;
+        try {
+            if (!BASELINE) {
+                String shimPath = System.getProperty("raylauncher.vulkanShim");
+                if (shimPath == null || !nativeOpen(shimPath)) {
+                    LOGGER.warn("[M0b] Vulkan capture is unavailable in this launcher runtime");
+                    return;
+                }
+            }
+            if (FabricLoader.getInstance().isModLoaded("vitrail")) {
+                ClassLoader loader = M0bFrame.class.getClassLoader();
+                noPackWanted = Class.forName("dev.vitrail.render.PackChoice", false, loader).getMethod("noPackWanted");
+                drawingPack = Class.forName("dev.vitrail.render.PackChain", false, loader).getMethod("drawingPack");
+            }
+            enabled = true;
+            LOGGER.info("[M0b] World capture mode {}", MODE);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            disable(error);
+        }
+    }
+
+    public static void beginWorldFrame(boolean panoramic) {
+        if (!enabled) return;
+        endWorldFrame();
+        Minecraft game = Minecraft.getInstance();
+        if (panoramic || game.level == null || !game.gameRenderer.useImprovedTransparency()) return;
+        try {
+            // A selected pack may begin drawing partway through startup or a reload.
+            eligible = noPackWanted == null || ((boolean) noPackWanted.invoke(null) && !(boolean) drawingPack.invoke(null));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            disable(error);
+        }
+    }
+
+    public static void recordProjection(Matrix4f worldProjection) {
+        if (eligible && !loggedCapture) projection = worldProjection;
+    }
+
+    public static void captureDepth(RenderTarget target) {
+        if (!eligible || reachedDepth) return;
+        reachedDepth = true;
+        if (!(target.getColorTexture() instanceof VulkanGpuTexture color)
+                || !(target.getDepthTexture() instanceof VulkanGpuTexture depth)) return;
+        int width = target.width;
+        int height = target.height;
+        if (!canCopy(color, width, height) || !canCopy(depth, width, height)) return;
+        int colorFormat = VulkanConst.toVk(color.getFormat());
+        int depthFormat = VulkanConst.toVk(depth.getFormat());
+        if (colorFormat != VK_FORMAT_R8G8B8A8_UNORM
+                || (depthFormat != VK_FORMAT_D32_SFLOAT && depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT)) return;
+        if (!(RenderSystem.getDevice().createCommandEncoder() instanceof FrontendCommandEncoder frontend)
+                || !(frontend.backend() instanceof VulkanCommandEncoder encoder) || frontend.isInRenderPass()) return;
+
+        if (BASELINE) {
+            logCapture(color, depth, width, height);
+            return;
+        }
+
+        Ticket ticket = null;
+        VkCommandBuffer commands;
+        try {
+            long[] values = nativeBegin(colorFormat, depthFormat, width, height);
+            if (values == null) return;
+            ticket = Ticket.from(values);
+            commands = encoder.allocateAndBeginTransientCommandBuffer();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                if (ticket.initialize()) {
+                    int depthAspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+                    if (depth.getFormat().hasStencilAspect()) depthAspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                    initializeSlot(commands, stack, ticket, depthAspects);
+                }
+                copyImage(commands, stack, depth.vkImage(), ticket.depth(), VK_IMAGE_ASPECT_DEPTH_BIT, width, height);
+            }
+            checkEnd(commands);
+        } catch (RuntimeException | LinkageError error) {
+            if (ticket != null) nativeAbort(ticket.id(), true);
+            disable(error);
+            return;
+        }
+
+        if (ticket.waitReleaseValue() != 0) {
+            encoder.waitSemaphore(ticket.release(), ticket.waitReleaseValue(), ALL_COMMANDS);
+        }
+        // Once attached to the game submission, the copy must have a retirement signal.
+        encoder.execute(commands);
+        encoder.signalSemaphore(ticket.ready(), ticket.depthDoneValue(), ALL_COMMANDS);
+        frame = new Frame(ticket, encoder, color, depth, width, height);
+    }
+
+    public static void captureColor(RenderTarget target) {
+        if (frame == null) return;
+        Frame capture = frame;
+        frame = null;
+        Ticket ticket = capture.ticket();
+        if (target.getColorTexture() != capture.color() || !canCopy(capture.color(), capture.width(), capture.height())) {
+            nativeAbort(ticket.id(), false);
+            return;
+        }
+
+        VulkanCommandEncoder encoder = capture.encoder();
+        VkCommandBuffer commands;
+        try {
+            commands = encoder.allocateAndBeginTransientCommandBuffer();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                copyImage(commands, stack, capture.color().vkImage(), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT,
+                    capture.width(), capture.height());
+            }
+            checkEnd(commands);
+        } catch (RuntimeException | LinkageError error) {
+            nativeAbort(ticket.id(), false);
+            disable(error);
+            return;
+        }
+
+        encoder.execute(commands);
+        encoder.signalSemaphore(ticket.ready(), ticket.readyValue(), ALL_COMMANDS);
+        logCapture(capture.color(), capture.depth(), capture.width(), capture.height());
+    }
+
+    public static void endWorldFrame() {
+        if (eligible && !reachedDepth && !loggedMissingDepth) {
+            LOGGER.warn("[M0b] Eligible world frame did not reach executeOit");
+            loggedMissingDepth = true;
+        }
+        if (frame != null) {
+            if (!loggedMissingColor) {
+                LOGGER.warn("[M0b] Captured depth without a matching pre-HUD color capture");
+                loggedMissingColor = true;
+            }
+            nativeAbort(frame.ticket().id(), false);
+            frame = null;
+        }
+        eligible = false;
+        reachedDepth = false;
+        projection = null;
+    }
+
+    private static boolean canCopy(VulkanGpuTexture texture, int width, int height) {
+        return !texture.isClosed() && (texture.usage() & USAGE_COPY_SRC) != 0 && texture.getDepthOrLayers() == 1
+            && texture.getWidth(0) == width && texture.getHeight(0) == height;
+    }
+
+    private static void initializeSlot(VkCommandBuffer commands, MemoryStack stack, Ticket ticket, int depthAspects) {
+        VkImageMemoryBarrier.Buffer barriers = VkImageMemoryBarrier.calloc(2, stack);
+        initializeImage(barriers.position(0), ticket.depth(), depthAspects);
+        initializeImage(barriers.position(1), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT);
+        vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+            null, null, barriers.rewind());
+    }
+
+    private static void initializeImage(VkImageMemoryBarrier.Buffer imageBarrier, long image, int aspects) {
+        imageBarrier.sType$Default().oldLayout(VK_IMAGE_LAYOUT_UNDEFINED).newLayout(VK_IMAGE_LAYOUT_GENERAL)
+            .dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED).image(image);
+        imageBarrier.subresourceRange().aspectMask(aspects).levelCount(1).layerCount(1);
+    }
+
+    private static void copyImage(VkCommandBuffer commands, MemoryStack stack, long source, long destination,
+                                  int aspect, int width, int height) {
+        VulkanCommandEncoder.memoryBarrier(commands, stack);
+        VkImageCopy.Buffer regions = VkImageCopy.calloc(1, stack);
+        regions.srcSubresource().aspectMask(aspect).layerCount(1);
+        regions.dstSubresource().aspectMask(aspect).layerCount(1);
+        regions.extent().set(width, height, 1);
+        vkCmdCopyImage(commands, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, regions);
+        VulkanCommandEncoder.memoryBarrier(commands, stack);
+    }
+
+    private static void checkEnd(VkCommandBuffer buffer) {
+        int result = vkEndCommandBuffer(buffer);
+        if (result != VK_SUCCESS) throw new IllegalStateException("vkEndCommandBuffer failed (" + result + ")");
+    }
+
+    private static void logCapture(VulkanGpuTexture color, VulkanGpuTexture depth, int width, int height) {
+        if (loggedCapture) return;
+        LOGGER.info("[M0b] World attachments mode={} color={} solidDepth={} size={}x{} projection={}",
+            MODE, color.getFormat(), depth.getFormat(), width, height,
+            projection == null ? "unavailable" : Arrays.toString(projection.get(new float[16])));
+        loggedCapture = true;
+    }
+
+    private static void disable(Throwable error) {
+        enabled = false;
+        eligible = false;
+        LOGGER.warn("[M0b] World capture disabled", error);
+    }
+
+    private static native boolean nativeOpen(String shimPath);
+    private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
+    private static native void nativeAbort(long id, boolean recordingDiscarded);
+}

@@ -3,7 +3,7 @@
   "id": "amethyst-metal4",
   "version": "${version}",
   "name": "Amethyst Metal 4 Diagnostics",
-  "description": "Records the active Minecraft 26.3 renderer and the Amethyst native JNI result.",
+  "description": "Records the active Minecraft 26.3 renderer and supports the Vulkan-to-Metal world capture diagnostic.",
   "environment": "client",
   "entrypoints": { "client": ["dev.amethyst.metal4.Metal4Diagnostics"] },
   "mixins": ["amethyst-metal4.mixins.json"],

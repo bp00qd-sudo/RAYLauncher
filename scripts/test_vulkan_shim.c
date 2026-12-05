@@ -3,6 +3,170 @@
 
 #include "../Natives/runtime26/vulkan-shim.c"
 
+// Isolate CPU admission and Vulkan create-info forwarding from the Metal SDK.
+void RAYM0bLifecycleRegisterDevice(VkDevice device, PFN_vkGetDeviceProcAddr lookup, bool enabled) {
+    (void)device; (void)lookup; assert(enabled);
+}
+bool RAYM0bLifecycleForgetDevice(VkDevice device) { (void)device; return true; }
+void RAYM0bLifecycleRecordQueue(VkDevice device, VkQueue queue) { (void)device; (void)queue; }
+VkResult RAYM0bLifecyclePresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR present) {
+    return present(queue, info);
+}
+void RAYM0bLifecycleSetActive(uint64_t generation) { (void)generation; }
+bool RAYM0bLifecycleCommitMarkers(uint64_t generation) { (void)generation; return true; }
+bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadline) {
+    (void)generation; (void)deadline; return true;
+}
+bool RAYM0bLifecycleCaptureAllowed(void) { return false; }
+void RAYM0bLifecycleDisableCapture(const char *reason) { (void)reason; }
+bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDeviceProcAddr lookup,
+        PFN_vkGetPhysicalDeviceMemoryProperties memory, uint32_t mode, uint64_t generation, VkFormat color,
+        VkFormat depth, uint32_t width, uint32_t height, RAYM0bFrameTicket *ticket) {
+    (void)physical; (void)device; (void)lookup; (void)memory; (void)mode; (void)generation;
+    (void)color; (void)depth; (void)width; (void)height; (void)ticket;
+    return false;
+}
+void RAYM0bFrameAbort(uint64_t id, bool discarded) { (void)id; (void)discarded; }
+void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result, bool metal,
+                              uint64_t generation) {
+    (void)count; (void)submits; (void)result; (void)metal; (void)generation;
+}
+bool RAYM0bFrameDrainComplete(void) { return true; }
+bool RAYM0bFrameRetireDevice(VkDevice device) { (void)device; return true; }
+
+static const VkPhysicalDevice fakePhysical = (VkPhysicalDevice)(uintptr_t)1;
+static const VkInstance fakeInstance = (VkInstance)(uintptr_t)2;
+static const VkDevice fakeDevice = (VkDevice)(uintptr_t)3;
+static const VkDeviceCreateInfo *expectedOriginal;
+static bool expectAugmentation;
+static bool supportMaintenance = true;
+
+static VkResult VKAPI_CALL fakeInstanceExtensions(const char *layer, uint32_t *count, VkExtensionProperties *properties) {
+    assert(!layer);
+    if (properties) {
+        strcpy(properties[0].extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        strcpy(properties[1].extensionName, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+    }
+    *count = 2;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fakeCreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator,
+                                             VkInstance *instance) {
+    assert(!allocator);
+    assert(info->enabledExtensionCount == 3);
+    assert(hasMetalExport(info->pNext, VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT));
+    assert(hasMetalExport(info->pNext, VK_EXPORT_METAL_OBJECT_TYPE_METAL_COMMAND_QUEUE_BIT_EXT));
+    *instance = fakeInstance;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fakeEnumeratePhysical(VkInstance instance, uint32_t *count, VkPhysicalDevice *physical) {
+    assert(instance == fakeInstance);
+    if (physical) *physical = fakePhysical;
+    *count = 1;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fakeDeviceExtensions(VkPhysicalDevice physical, const char *layer, uint32_t *count,
+                                                 VkExtensionProperties *properties) {
+    assert(physical == fakePhysical && !layer);
+    if (properties) {
+        strcpy(properties[0].extensionName, VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+        strcpy(properties[1].extensionName, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+    }
+    *count = 2;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL fakeFeatures(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *features) {
+    assert(physical == fakePhysical);
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR *maintenance = features->pNext;
+    assert(maintenance->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR);
+    maintenance->swapchainMaintenance1 = supportMaintenance;
+    VkPhysicalDeviceTimelineSemaphoreFeatures *timeline = maintenance->pNext;
+    assert(timeline->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+    timeline->timelineSemaphore = VK_TRUE;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL fakeInstanceLookup(VkInstance instance, const char *name) {
+    assert(instance == fakeInstance);
+    if (strcmp(name, "vkEnumeratePhysicalDevices") == 0) return (PFN_vkVoidFunction)fakeEnumeratePhysical;
+    if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) return (PFN_vkVoidFunction)fakeDeviceExtensions;
+    if (strcmp(name, "vkGetPhysicalDeviceFeatures2") == 0) return (PFN_vkVoidFunction)fakeFeatures;
+    return NULL;
+}
+
+static VkResult VKAPI_CALL fakeCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                           const VkAllocationCallbacks *allocator, VkDevice *device) {
+    assert(physical == fakePhysical && !allocator);
+    if (expectAugmentation) {
+        assert(info != expectedOriginal && info->enabledExtensionCount == 3);
+        assert(info->pEnabledFeatures == expectedOriginal->pEnabledFeatures);
+        assert(containsExtension(info->enabledExtensionCount, info->ppEnabledExtensionNames,
+                                 VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
+        const VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR *maintenance = info->pNext;
+        assert(maintenance->swapchainMaintenance1 == VK_TRUE && maintenance->pNext == expectedOriginal->pNext);
+        assert(timelineEnabled(info->pNext));
+    } else {
+        assert(info == expectedOriginal);
+    }
+    *device = fakeDevice;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL fakeDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
+    assert(device == fakeDevice && !allocator);
+}
+
+static void VKAPI_CALL fakeDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator) {
+    assert(instance == fakeInstance && !allocator);
+}
+
+static void testNegotiation(void) {
+    driver.vkCreateInstance = fakeCreateInstance;
+    driver.vkEnumerateInstanceExtensionProperties = fakeInstanceExtensions;
+    driver.vkGetInstanceProcAddr = fakeInstanceLookup;
+    driver.vkCreateDevice = fakeCreateDevice;
+    driver.vkDestroyDevice = fakeDestroyDevice;
+    driver.vkDestroyInstance = fakeDestroyInstance;
+    RAYVulkanConfigureM0b("baseline");
+    assert(RAYVulkanSetActive(true));
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
+    VkExportMetalObjectCreateInfoEXT export = { .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT };
+    const char *instanceExtensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME };
+    VkInstanceCreateInfo instanceInfo = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+        .pNext = &export, .enabledExtensionCount = 2, .ppEnabledExtensionNames = instanceExtensions };
+    VkInstance instance = VK_NULL_HANDLE;
+    assert(vkCreateInstance(&instanceInfo, NULL, &instance) == VK_SUCCESS && instance == fakeInstance);
+    assert(instanceInfo.pNext == &export && !export.pNext && instanceInfo.enabledExtensionCount == 2);
+
+    VkPhysicalDeviceVulkan12Features core = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                             .timelineSemaphore = VK_TRUE };
+    VkBaseInStructure unknown = { .sType = VK_STRUCTURE_TYPE_MAX_ENUM, .pNext = (const VkBaseInStructure *)&core };
+    const char *extensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_METAL_OBJECTS_EXTENSION_NAME };
+    VkPhysicalDeviceFeatures legacy = {0};
+    VkDeviceCreateInfo deviceInfo = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &unknown,
+        .enabledExtensionCount = 2, .ppEnabledExtensionNames = extensions, .pEnabledFeatures = &legacy };
+    expectedOriginal = &deviceInfo;
+    VkDevice device = VK_NULL_HANDLE;
+    expectAugmentation = true;
+    assert(vkCreateDevice(fakePhysical, &deviceInfo, NULL, &device) == VK_SUCCESS);
+    assert(atomic_load(&m0bDevice) == device && deviceInfo.pNext == &unknown && unknown.pNext == (void *)&core);
+    vkDestroyDevice(device, NULL);
+
+    expectAugmentation = false;
+    core.timelineSemaphore = VK_FALSE;
+    assert(vkCreateDevice(fakePhysical, &deviceInfo, NULL, &device) == VK_SUCCESS && !atomic_load(&m0bDevice));
+    core.timelineSemaphore = VK_TRUE;
+    supportMaintenance = false;
+    assert(vkCreateDevice(fakePhysical, &deviceInfo, NULL, &device) == VK_SUCCESS && !atomic_load(&m0bDevice));
+    vkDestroyInstance(instance, NULL);
+    RAYVulkanConfigureM0b("off");
+    assert(RAYVulkanSetActive(false));
+}
+
 static _Atomic bool workerAtEntry;
 static _Atomic bool driverEntered;
 static _Atomic bool holdDriver;
@@ -63,6 +227,7 @@ int main(void) {
     driver.vkQueueSubmit = fakeSubmit;
     assert(vkGetDeviceProcAddr(VK_NULL_HANDLE, "vkQueueSubmit") == (PFN_vkVoidFunction)vkQueueSubmit);
     assert(vkGetDeviceProcAddr(VK_NULL_HANDLE, "vkQueueSubmit2") == NULL);
+    testNegotiation();
 
     pthread_t worker = startSubmit(false);
     RAYVulkanEnterBackground();

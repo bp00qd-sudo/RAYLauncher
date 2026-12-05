@@ -4,21 +4,26 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#define VK_USE_PLATFORM_METAL_EXT
 #include "jni.h"
-#include "vulkan/vulkan_core.h"
+#include "vulkan/vulkan.h"
+#include "m0b-frame.h"
+#include "m0b-lifecycle.h"
 
 #define EXPORT __attribute__((visibility("default")))
-
-// The bundled headers predate Vulkan 1.3. This shim only forwards the pointer.
-typedef struct VkSubmitInfo2 VkSubmitInfo2;
-typedef VkResult (VKAPI_PTR *PFN_vkQueueSubmit2)(VkQueue, uint32_t, const VkSubmitInfo2 *, VkFence);
 
 static struct {
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr;
+    PFN_vkCreateInstance vkCreateInstance;
+    PFN_vkDestroyInstance vkDestroyInstance;
+    PFN_vkCreateDevice vkCreateDevice;
+    PFN_vkDestroyDevice vkDestroyDevice;
+    PFN_vkEnumerateInstanceExtensionProperties vkEnumerateInstanceExtensionProperties;
     PFN_vkAcquireNextImageKHR vkAcquireNextImageKHR;
     PFN_vkAcquireNextImage2KHR vkAcquireNextImage2KHR;
     PFN_vkQueueSubmit vkQueueSubmit;
@@ -39,6 +44,26 @@ static struct {
 static _Atomic uint64_t scene = CLOSED;
 static pthread_mutex_t stateMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stateChanged = PTHREAD_COND_INITIALIZER;
+
+enum { M0B_OFF, M0B_BASELINE, M0B_PIPELINE, M0B_WAIT };
+enum { DRIVER_DRAIN_NS = 80000000, M0B_DRAIN_NS = 300000000 };
+static _Atomic unsigned m0bMode;
+static _Atomic(VkInstance) m0bInstance;
+static _Atomic(VkDevice) m0bDevice;
+static VkPhysicalDevice m0bPhysicalDevice;
+// These three fields are owned by UIKit's scene callbacks.
+static bool m0bMarkersCommitted;
+static uint64_t m0bMarkerGeneration;
+static int64_t m0bDrainDeadline;
+
+EXPORT void RAYVulkanConfigureM0b(const char *value) {
+    unsigned mode = M0B_OFF;
+    if (strcmp(value, "baseline") == 0) mode = M0B_BASELINE;
+    if (strcmp(value, "pipeline") == 0) mode = M0B_PIPELINE;
+    if (strcmp(value, "wait") == 0) mode = M0B_WAIT;
+    atomic_store(&m0bMode, mode);
+    if (mode != M0B_OFF) fprintf(stderr, "[M0b] Requested mode %s\n", value);
+}
 
 EXPORT bool RAYVulkanInitialize(const char *driverPath) {
     // Initialize once on UIKit before the JVM or SDL resolves Vulkan symbols.
@@ -62,6 +87,11 @@ EXPORT bool RAYVulkanInitialize(const char *driverPath) {
     } while (0)
     LOAD(vkGetInstanceProcAddr);
     LOAD(vkGetDeviceProcAddr);
+    LOAD(vkCreateInstance);
+    LOAD(vkDestroyInstance);
+    LOAD(vkCreateDevice);
+    LOAD(vkDestroyDevice);
+    LOAD(vkEnumerateInstanceExtensionProperties);
     LOAD(vkAcquireNextImageKHR);
     LOAD(vkAcquireNextImage2KHR);
     LOAD(vkQueueSubmit);
@@ -83,6 +113,145 @@ static void notifyWaiters(void) {
     pthread_mutex_unlock(&stateMutex);
 }
 
+static bool containsExtension(uint32_t count, const char *const *names, const char *name) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (strcmp(names[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static bool advertisesExtension(uint32_t count, const VkExtensionProperties *properties, const char *name) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (strcmp(properties[i].extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
+static const char **appendExtensions(uint32_t *count, const char *const *original,
+                                     uint32_t extraCount, const char *const *extras) {
+    if (*count > UINT32_MAX - extraCount) return NULL;
+    const char **names = calloc((size_t)*count + extraCount, sizeof(*names));
+    if (!names) return NULL;
+    if (*count) memcpy(names, original, *count * sizeof(*names));
+    for (uint32_t i = 0; i < extraCount; ++i) {
+        if (!containsExtension(*count, names, extras[i])) names[(*count)++] = extras[i];
+    }
+    return names;
+}
+
+static const VkBaseInStructure *findStructure(const void *chain, VkStructureType type) {
+    for (const VkBaseInStructure *node = chain; node; node = node->pNext) {
+        if (node->sType == type) return node;
+    }
+    return NULL;
+}
+
+static bool timelineEnabled(const void *chain) {
+    const VkPhysicalDeviceVulkan12Features *core =
+        (const void *)findStructure(chain, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    const VkPhysicalDeviceTimelineSemaphoreFeatures *timeline =
+        (const void *)findStructure(chain, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
+    if (core) return !timeline && core->timelineSemaphore == VK_TRUE;
+    return timeline && timeline->timelineSemaphore == VK_TRUE;
+}
+
+static bool hasMetalExport(const void *chain, VkExportMetalObjectTypeFlagBitsEXT type) {
+    for (const VkBaseInStructure *node = chain; node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT &&
+            ((const VkExportMetalObjectCreateInfoEXT *)node)->exportObjectType == type) return true;
+    }
+    return false;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info,
+                                                       const VkAllocationCallbacks *allocator, VkInstance *output) {
+    if (!atomic_load(&m0bMode) || atomic_load(&m0bInstance) || !info->pApplicationInfo ||
+        info->pApplicationInfo->apiVersion < VK_API_VERSION_1_2 ||
+        !containsExtension(info->enabledExtensionCount, info->ppEnabledExtensionNames, VK_KHR_SURFACE_EXTENSION_NAME)) {
+        return driver.vkCreateInstance(info, allocator, output);
+    }
+
+    const char *needed[] = {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME};
+    uint32_t count = 0;
+    VkExtensionProperties *properties = NULL;
+    if (driver.vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) == VK_SUCCESS && count) {
+        properties = calloc(count, sizeof(*properties));
+    }
+    bool supported = properties && driver.vkEnumerateInstanceExtensionProperties(NULL, &count, properties) == VK_SUCCESS &&
+                     advertisesExtension(count, properties, needed[0]) && advertisesExtension(count, properties, needed[1]);
+    free(properties);
+    VkInstanceCreateInfo extended = *info;
+    const char **names = supported ? appendExtensions(&extended.enabledExtensionCount, info->ppEnabledExtensionNames,
+                                                       2, needed) : NULL;
+    if (!names) {
+        fprintf(stderr, "[M0b] Instance surface maintenance unavailable\n");
+        return driver.vkCreateInstance(info, allocator, output);
+    }
+    extended.ppEnabledExtensionNames = names;
+    VkExportMetalObjectCreateInfoEXT device = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT,
+    };
+    VkExportMetalObjectCreateInfoEXT queue = device;
+    queue.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_COMMAND_QUEUE_BIT_EXT;
+    if (!hasMetalExport(info->pNext, device.exportObjectType)) {
+        device.pNext = extended.pNext;
+        extended.pNext = &device;
+    }
+    if (!hasMetalExport(info->pNext, queue.exportObjectType)) {
+        queue.pNext = extended.pNext;
+        extended.pNext = &queue;
+    }
+    VkResult result = driver.vkCreateInstance(&extended, allocator, output);
+    free(names);
+    if (result == VK_SUCCESS) atomic_store(&m0bInstance, *output);
+    if (result == VK_ERROR_EXTENSION_NOT_PRESENT || result == VK_ERROR_FEATURE_NOT_PRESENT) {
+        fprintf(stderr, "[M0b] Instance augmentation failed (%d), using the game request\n", result);
+        return driver.vkCreateInstance(info, allocator, output);
+    }
+    return result;
+}
+
+static bool belongsToInstance(VkInstance instance, VkPhysicalDevice physical) {
+    PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)
+        driver.vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices");
+    uint32_t count = 0;
+    if (!enumerate || enumerate(instance, &count, NULL) != VK_SUCCESS || !count) return false;
+    VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
+    if (!devices) return false;
+    bool found = false;
+    if (enumerate(instance, &count, devices) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) found |= devices[i] == physical;
+    }
+    free(devices);
+    return found;
+}
+
+static bool supportsCaptureDevice(VkInstance instance, VkPhysicalDevice physical, const char *const *needed) {
+    PFN_vkEnumerateDeviceExtensionProperties enumerate = (PFN_vkEnumerateDeviceExtensionProperties)
+        driver.vkGetInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties");
+    PFN_vkGetPhysicalDeviceFeatures2 query = (PFN_vkGetPhysicalDeviceFeatures2)
+        driver.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2");
+    uint32_t count = 0;
+    if (!enumerate || !query || enumerate(physical, NULL, &count, NULL) != VK_SUCCESS || !count) return false;
+    VkExtensionProperties *properties = calloc(count, sizeof(*properties));
+    if (!properties) return false;
+    bool supported = enumerate(physical, NULL, &count, properties) == VK_SUCCESS &&
+                     advertisesExtension(count, properties, needed[0]) && advertisesExtension(count, properties, needed[1]);
+    free(properties);
+    if (!supported) return false;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+    };
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+        .pNext = &timeline,
+    };
+    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &maintenance };
+    query(physical, &features);
+    return maintenance.swapchainMaintenance1 == VK_TRUE && timeline.timelineSemaphore == VK_TRUE;
+}
+
 EXPORT bool RAYVulkanSetActive(bool active) {
     uint64_t current = atomic_load(&scene);
     uint64_t next;
@@ -92,7 +261,10 @@ EXPORT bool RAYVulkanSetActive(bool active) {
         next = (current + GENERATION_STEP) ^ CLOSED;
     } while (!atomic_compare_exchange_weak(&scene, &current, next));
 
-    if (active) notifyWaiters();
+    if (active) {
+        if (atomic_load(&m0bMode)) RAYM0bLifecycleSetActive(next >> 32);
+        notifyWaiters();
+    }
     fprintf(stderr, "[Vulkan Shim] Scene %llu %s, %llu Vulkan calls in flight\n",
             (unsigned long long)(next >> 32), active ? "active" : "inactive",
             (unsigned long long)(next & CALL_COUNT_MASK));
@@ -105,14 +277,10 @@ static int64_t monotonicNanoseconds(void) {
     return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-EXPORT void RAYVulkanEnterBackground(void) {
-    RAYVulkanSetActive(false);
-    // The packaged driver submits synchronously. This drains Vulkan callers
-    // without issuing another Metal command or waiting for Java/SDL to pause.
-    const int64_t deadline = monotonicNanoseconds() + 80000000;
+static uint64_t waitForDriverCalls(int64_t deadline) {
     pthread_mutex_lock(&stateMutex);
     uint64_t current = atomic_load(&scene);
-    while (current & CALL_COUNT_MASK) {
+    while ((current & CALL_COUNT_MASK) && !(current & RESTART_REQUIRED)) {
         int64_t remaining = deadline - monotonicNanoseconds();
         if (remaining <= 0) {
             // If the last caller races the deadline, let its CAS win the drain.
@@ -123,11 +291,47 @@ EXPORT void RAYVulkanEnterBackground(void) {
             }
             continue;
         }
-        struct timespec timeout = { .tv_nsec = (long)remaining };
+        struct timespec timeout = {
+            .tv_sec = (time_t)(remaining / 1000000000),
+            .tv_nsec = (long)(remaining % 1000000000),
+        };
         pthread_cond_timedwait_relative_np(&stateChanged, &stateMutex, &timeout);
         current = atomic_load(&scene);
     }
     pthread_mutex_unlock(&stateMutex);
+    return current;
+}
+
+EXPORT void RAYVulkanWillResignActive(void) {
+    if (!RAYVulkanSetActive(false) || !atomic_load(&m0bMode)) return;
+    int64_t now = monotonicNanoseconds();
+    m0bDrainDeadline = now + M0B_DRAIN_NS;
+    uint64_t current = waitForDriverCalls(now + DRIVER_DRAIN_NS);
+    m0bMarkerGeneration = current >> 32;
+    m0bMarkersCommitted = !(current & RESTART_REQUIRED) && RAYM0bLifecycleCommitMarkers(m0bMarkerGeneration);
+}
+
+EXPORT void RAYVulkanEnterBackground(void) {
+    RAYVulkanSetActive(false);
+    uint64_t current = waitForDriverCalls(monotonicNanoseconds() + DRIVER_DRAIN_NS);
+    if (!(current & RESTART_REQUIRED) && atomic_load(&m0bDevice)) {
+        const uint64_t generation = current >> 32;
+        bool drained = m0bMarkerGeneration == generation && m0bMarkersCommitted &&
+            RAYM0bLifecycleWaitForMarkers(generation, (uint64_t)m0bDrainDeadline);
+        while (drained && !RAYM0bFrameDrainComplete()) {
+            if (monotonicNanoseconds() >= m0bDrainDeadline) {
+                drained = false;
+                break;
+            }
+            nanosleep(&(const struct timespec){ .tv_nsec = 1000000 }, NULL);
+        }
+        if (!drained) {
+            current = atomic_fetch_or(&scene, RESTART_REQUIRED) | RESTART_REQUIRED;
+            fprintf(stderr, "[M0b] Scene %llu GPU drain incomplete, restart required\n", (unsigned long long)generation);
+        } else {
+            fprintf(stderr, "[M0b] Scene %llu Metal queues scheduled, present and capture complete\n", (unsigned long long)generation);
+        }
+    }
 
     if (current & RESTART_REQUIRED) {
         fprintf(stderr, "[Vulkan Shim] Scene %llu drain timed out with %llu Vulkan calls in flight, restart required\n",
@@ -171,6 +375,102 @@ static void leaveDriver(void) {
     if ((previous & CLOSED) && (previous & CALL_COUNT_MASK) == 1) notifyWaiters();
 }
 
+static bool registerQueues(VkDevice device, const VkDeviceCreateInfo *info) {
+    PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)driver.vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
+    PFN_vkGetDeviceQueue2 getQueue2 = (PFN_vkGetDeviceQueue2)driver.vkGetDeviceProcAddr(device, "vkGetDeviceQueue2");
+    for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
+        const VkDeviceQueueCreateInfo *requested = &info->pQueueCreateInfos[i];
+        for (uint32_t index = 0; index < requested->queueCount; ++index) {
+            VkQueue queue = VK_NULL_HANDLE;
+            if (requested->flags && getQueue2) {
+                const VkDeviceQueueInfo2 queueInfo = {
+                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+                    .flags = requested->flags,
+                    .queueFamilyIndex = requested->queueFamilyIndex,
+                    .queueIndex = index,
+                };
+                getQueue2(device, &queueInfo, &queue);
+            } else if (!requested->flags && getQueue) {
+                getQueue(device, requested->queueFamilyIndex, index, &queue);
+            }
+            if (!queue) return false;
+            RAYM0bLifecycleRecordQueue(device, queue);
+        }
+    }
+    return true;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+                                                     const VkAllocationCallbacks *allocator, VkDevice *output) {
+    VkInstance instance = atomic_load(&m0bInstance);
+    if (!atomic_load(&m0bMode) || !instance || atomic_load(&m0bDevice) || !belongsToInstance(instance, physical)) {
+        return driver.vkCreateDevice(physical, info, allocator, output);
+    }
+    const char *needed[] = { VK_EXT_METAL_OBJECTS_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
+    const VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR *existing =
+        (const void *)findStructure(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR);
+    if (!timelineEnabled(info->pNext) || (existing && existing->swapchainMaintenance1 != VK_TRUE) ||
+        !containsExtension(info->enabledExtensionCount, info->ppEnabledExtensionNames, VK_KHR_SWAPCHAIN_EXTENSION_NAME) ||
+        !supportsCaptureDevice(instance, physical, needed)) {
+        fprintf(stderr, "[M0b] Device timeline or swapchain maintenance unavailable\n");
+        return driver.vkCreateDevice(physical, info, allocator, output);
+    }
+    VkDeviceCreateInfo extended = *info;
+    const char **names = appendExtensions(&extended.enabledExtensionCount, info->ppEnabledExtensionNames, 2, needed);
+    if (!names) return driver.vkCreateDevice(physical, info, allocator, output);
+    extended.ppEnabledExtensionNames = names;
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
+        .pNext = (void *)info->pNext,
+        .swapchainMaintenance1 = VK_TRUE,
+    };
+    if (!existing) extended.pNext = &maintenance;
+    if (!enterDriver()) {
+        free(names);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    VkResult result = driver.vkCreateDevice(physical, &extended, allocator, output);
+    free(names);
+    if (result == VK_SUCCESS) {
+        m0bPhysicalDevice = physical;
+        uint64_t current = atomic_load(&scene);
+        RAYM0bLifecycleSetActive(current >> 32);
+        RAYM0bLifecycleRegisterDevice(*output, driver.vkGetDeviceProcAddr, true);
+        if (!registerQueues(*output, info)) RAYM0bLifecycleRecordQueue(*output, VK_NULL_HANDLE);
+        atomic_store(&m0bDevice, *output);
+        fprintf(stderr, "[M0b] Device Metal objects, timeline and present fences enabled\n");
+    } else if (result == VK_ERROR_EXTENSION_NOT_PRESENT || result == VK_ERROR_FEATURE_NOT_PRESENT) {
+        fprintf(stderr, "[M0b] Device augmentation failed (%d), using the game request\n", result);
+        result = driver.vkCreateDevice(physical, info, allocator, output);
+    }
+    leaveDriver();
+    return result;
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
+    if (device && device == atomic_load(&m0bDevice)) {
+        if (!enterDriver()) return;
+        if (!RAYM0bFrameRetireDevice(device) || !RAYM0bLifecycleForgetDevice(device)) {
+            RAYM0bLifecycleDisableCapture("retained Vulkan device while capture resources are in flight");
+            leaveDriver();
+            return;
+        }
+        atomic_store(&m0bDevice, VK_NULL_HANDLE);
+        driver.vkDestroyDevice(device, allocator);
+        leaveDriver();
+        return;
+    }
+    driver.vkDestroyDevice(device, allocator);
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks *allocator) {
+    if (instance == atomic_load(&m0bInstance)) {
+        if (atomic_load(&m0bDevice)) return;
+        atomic_store(&m0bInstance, VK_NULL_HANDLE);
+    }
+    driver.vkDestroyInstance(instance, allocator);
+}
+
 JNIEXPORT jboolean JNICALL Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive(JNIEnv *env, jclass cls) {
     (void)env;
     (void)cls;
@@ -181,6 +481,37 @@ JNIEXPORT void JNICALL Java_net_kdt_pojavlaunch_SceneGate_awaitForeground(JNIEnv
     (void)env;
     (void)cls;
     awaitForeground();
+}
+
+EXPORT bool RAYVulkanM0bBegin(int colorFormat, int depthFormat, int width, int height, uint64_t values[9]) {
+    unsigned mode = atomic_load(&m0bMode);
+    uint64_t current = atomic_load(&scene);
+    VkDevice device = atomic_load(&m0bDevice);
+    VkInstance instance = atomic_load(&m0bInstance);
+    if (mode < M0B_PIPELINE || !device || !instance || width <= 0 || height <= 0 ||
+        !RAYM0bLifecycleCaptureAllowed()) return false;
+    for (;;) {
+        if (current & CLOSED) return false;
+        if (atomic_compare_exchange_weak(&scene, &current, current + 1)) break;
+    }
+    PFN_vkGetPhysicalDeviceMemoryProperties memoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        driver.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
+    RAYM0bFrameTicket ticket = {0};
+    bool begun = memoryProperties && RAYM0bFrameBegin(m0bPhysicalDevice, device, driver.vkGetDeviceProcAddr,
+        memoryProperties, mode, current >> 32, (VkFormat)colorFormat, (VkFormat)depthFormat,
+        (uint32_t)width, (uint32_t)height, &ticket);
+    if (begun) {
+        const uint64_t encoded[] = { ticket.id, (uint64_t)(uintptr_t)ticket.color, (uint64_t)(uintptr_t)ticket.depth,
+            (uint64_t)(uintptr_t)ticket.ready, (uint64_t)(uintptr_t)ticket.released,
+            ticket.depthDoneValue, ticket.readyValue, ticket.waitReleaseValue, ticket.initialize };
+        memcpy(values, encoded, sizeof(encoded));
+    }
+    leaveDriver();
+    return begun;
+}
+
+EXPORT void RAYVulkanM0bAbort(uint64_t id, bool recordingDiscarded) {
+    RAYM0bFrameAbort(id, recordingDiscarded);
 }
 
 #define GUARDED_VULKAN_CALL(name, parameters, arguments) \
@@ -199,21 +530,53 @@ GUARDED_VULKAN_CALL(vkAcquireNextImage2KHR,
     (VkDevice device, const VkAcquireNextImageInfoKHR *info, uint32_t *image), (device, info, image))
 GUARDED_VULKAN_CALL(vkQueueSubmit,
     (VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence), (queue, count, submits, fence))
-GUARDED_VULKAN_CALL(vkQueueSubmit2,
-    (VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence), (queue, count, submits, fence))
-GUARDED_VULKAN_CALL(vkQueueSubmit2KHR,
-    (VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence), (queue, count, submits, fence))
-GUARDED_VULKAN_CALL(vkQueuePresentKHR, (VkQueue queue, const VkPresentInfoKHR *info), (queue, info))
 // MoltenVK's idle waits submit Metal work, including during swapchain resets.
 GUARDED_VULKAN_CALL(vkQueueWaitIdle, (VkQueue queue), (queue))
 GUARDED_VULKAN_CALL(vkDeviceWaitIdle, (VkDevice device), (device))
 #undef GUARDED_VULKAN_CALL
+
+static VkResult submit2(PFN_vkQueueSubmit2 function, VkQueue queue, uint32_t count,
+                        const VkSubmitInfo2 *submits, VkFence fence) {
+    if (!function) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!enterDriver()) return VK_ERROR_DEVICE_LOST;
+    VkResult result = function(queue, count, submits, fence);
+    if (atomic_load(&m0bMode) >= M0B_PIPELINE && atomic_load(&m0bDevice)) {
+        uint64_t current = atomic_load(&scene);
+        bool allowMetal = !(current & CLOSED) && RAYM0bLifecycleCaptureAllowed();
+        RAYM0bFrameObserveSubmit(count, submits, result, allowMetal, current >> 32);
+    }
+    leaveDriver();
+    return result;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count,
+                                                    const VkSubmitInfo2 *submits, VkFence fence) {
+    return submit2(driver.vkQueueSubmit2, queue, count, submits, fence);
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2KHR(VkQueue queue, uint32_t count,
+                                                       const VkSubmitInfo2 *submits, VkFence fence) {
+    return submit2(driver.vkQueueSubmit2KHR, queue, count, submits, fence);
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    if (!driver.vkQueuePresentKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!enterDriver()) return VK_ERROR_DEVICE_LOST;
+    VkResult result = atomic_load(&m0bDevice) ? RAYM0bLifecyclePresent(queue, info, driver.vkQueuePresentKHR)
+                                           : driver.vkQueuePresentKHR(queue, info);
+    leaveDriver();
+    return result;
+}
 
 static PFN_vkVoidFunction wrapEntryPoint(const char *name, PFN_vkVoidFunction original) {
     if (!original) return NULL;
 #define WRAP(entry) if (strcmp(name, #entry) == 0) return (PFN_vkVoidFunction)entry
     WRAP(vkGetInstanceProcAddr);
     WRAP(vkGetDeviceProcAddr);
+    WRAP(vkCreateInstance);
+    WRAP(vkDestroyInstance);
+    WRAP(vkCreateDevice);
+    WRAP(vkDestroyDevice);
     WRAP(vkAcquireNextImageKHR);
     WRAP(vkAcquireNextImage2KHR);
     WRAP(vkQueueSubmit);

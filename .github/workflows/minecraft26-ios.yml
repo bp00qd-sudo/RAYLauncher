@@ -46,13 +46,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '25.0.5+8.0.LTS'
-      - name: Test Vulkan shim admission and background drain
-        run: |
-          test_dir="$(mktemp -d)"
-          xcrun --sdk macosx clang -std=gnu11 -Wall -Wextra -Werror \
-            -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" -I Natives/external/mesa \
-            scripts/test_vulkan_shim.c -o "$test_dir/vulkan-shim-test"
-          "$test_dir/vulkan-shim-test"
       - name: Install build tools
         run: brew install make ldid ninja autoconf automake libtool pkgconf
       - name: Build verified launcher runtime
@@ -70,9 +63,9 @@ jobs:
             JavaApp/minecraft26/test/net/minecraft/util/Util.java JavaApp/minecraft26/test/org/lwjgl/opengl/GL.java \
             JavaApp/minecraft26/test/MacosCompatibilityTest.java
           # OpenGL initialization also works when the agent lives only in Pojav's child loader.
-          java -Xverify:all -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
+          java -Xverify:all -Draylauncher.traceOpenGL=true -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
             -javaagent:"$agent" -cp "$runtime/agent-test-classes" MacosCompatibilityTest opengl-only
-          java -Xverify:all -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
+          java -Xverify:all -Draylauncher.traceOpenGL=true -Djava.system.class.loader=net.kdt.pojavlaunch.PojavClassLoader \
             -javaagent:"$agent" -cp "$agent:$runtime/agent-test-classes:$cache/26.3-client.jar" \
             MacosCompatibilityTest
           bash metal4/runtime/build_ios.sh "$runtime/native" "$cache/MoltenVK-ios.tar" "$JAVA_HOME"

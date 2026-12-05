@@ -157,6 +157,8 @@ M0a 固定 iOS 小版本、Java 25 构建、签名、已安装 entitlement 和�
 
 首版验收 M0a 至 M3 的默认体素原生档与原版 Complementary 的空间超分档，以及同一安装下的光影导入与模式切换。近景硬件光追精细档、帧生成和标题画面同进程切换达到各自门槛后按设备或预设开放。
 
+M0b 首轮保留原 Vulkan 交换链，使用两组持久导出纹理。先在 OIT 开启且光影关闭的场景拷贝 `solidDepth` 和世界颜色，按 `baseline`、`pipeline`、`wait` 对照。基线深度按实际附件选择，固定版 Minecraft 26.3 主目标是 D32。双槽、Reverse-Z 和后台排空真机通过后，再接入轻量阴影与普通时域 2×。完整交接步骤和日志位置见 [真机操作](metal4/README.md#m0b-真实帧交接)。
+
 ## 7. 性能与画质验收
 
 主验收用 iPhone 16 60 Hz、横屏 `936×432 → 1872×864` 精确 2× 超分、视距 8 区块和固定相机路线，另跑区块频繁更新与高密度水、玻璃、树叶场景。把 `1872×864` 一次等比映射到实际 drawable，最终采样计入耗时和画质统计。世界画面使用完整内容视口。可交互 HUD 与 UIKit 按键避让安全区，触控坐标使用同一视口映射。M0a 将 `852×393 → 2556×1179` 作为独立 3× 超分器倍率上限探测，按具体超分器的倍率、格式和尺寸创建并编码验证；因 `393` 为奇数高度，若后续引入原生半分辨率或 `2×2` 滤波路径须改用偶数对齐尺寸。固定亮度 50%、室温 23 ± 2 °C 和供电状态，关闭低电量模式与自动亮度。连续跑 30 分钟，统计最后 10 分钟 P50／P95／P99，冷启动编译另计。120 Hz 数据在 iPhone 16 Pro 单列。 [iPhone 16 规格](https://support.apple.com/en-us/121029) · [iPhone 16 Pro 规格](https://support.apple.com/en-us/121031) · [MetalFX 倍率查询](https://developer.apple.com/documentation/metalfx/mtlfxtemporalscalerdescriptor/supportedinputcontentmaxscale(device:))

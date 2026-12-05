@@ -1,0 +1,637 @@
+#include "m0b-frame.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
+#include <vulkan/vulkan_metal.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <new>
+
+namespace {
+
+constexpr uint32_t pipelineMode = 2;
+constexpr uint32_t waitMode = 3;
+constexpr uint64_t producerTimeoutNs = 50 * NSEC_PER_MSEC;
+constexpr unsigned sampleGrid = 8;
+constexpr unsigned sampleCount = sampleGrid * sampleGrid;
+
+struct Image {
+    VkImage handle = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    id<MTLTexture> texture;
+};
+
+struct Frame {
+    uint64_t id = 0;
+    uint64_t depthDoneValue = 0;
+    uint64_t readyValue = 0;
+    uint64_t producerValue = 0;
+    uint64_t waitedRelease = 0;
+    bool aborted = false;
+    bool recordingDiscarded = false;
+    bool consumerQueued = false;
+    bool consumerComplete = false;
+};
+
+struct Slot {
+    Image color;
+    Image depth;
+    VkSemaphore ready = VK_NULL_HANDLE;
+    VkSemaphore released = VK_NULL_HANDLE;
+    id<MTLSharedEvent> readyEvent;
+    id<MTLSharedEvent> releaseEvent;
+    Frame current;
+    Frame previous;
+    uint64_t nextValue = 0;
+    uint64_t releaseValue = 0;
+    bool initialized = false;
+};
+
+struct Driver {
+    PFN_vkCreateImage createImage = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements getImageMemoryRequirements = nullptr;
+    PFN_vkAllocateMemory allocateMemory = nullptr;
+    PFN_vkFreeMemory freeMemory = nullptr;
+    PFN_vkBindImageMemory bindImageMemory = nullptr;
+    PFN_vkCreateSemaphore createSemaphore = nullptr;
+    PFN_vkDestroySemaphore destroySemaphore = nullptr;
+    PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue = nullptr;
+    PFN_vkWaitSemaphores waitSemaphores = nullptr;
+    PFN_vkExportMetalObjectsEXT exportMetalObjects = nullptr;
+};
+
+struct Pool {
+    VkDevice device = VK_NULL_HANDLE;
+    Driver driver;
+    uint64_t generation = 0;
+    uint32_t mode = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    id<MTLDevice> metal;
+    id<MTL4CommandQueue> queue;
+    id<MTLComputePipelineState> pipeline;
+    std::array<Slot, 2> slots;
+    size_t nextSlot = 0;
+    uint64_t reused = 0;
+    uint64_t pendingReuse = 0;
+    uint64_t saturated = 0;
+    uint64_t completed = 0;
+    uint64_t abandoned = 0;
+    std::array<double, 120> gpuSamples;
+    size_t gpuSampleCount = 0;
+    bool disabled = false;
+    bool uncertain = false;
+
+    ~Pool() {
+        clearResources();
+    }
+
+    void clearResources() {
+        for (Slot &slot : slots) {
+            if (slot.ready) driver.destroySemaphore(device, slot.ready, nullptr);
+            if (slot.released) driver.destroySemaphore(device, slot.released, nullptr);
+            for (const Image *image : {&slot.color, &slot.depth}) {
+                if (image->handle) driver.destroyImage(device, image->handle, nullptr);
+                if (image->memory) driver.freeMemory(device, image->memory, nullptr);
+            }
+            slot = {};
+        }
+        pipeline = nil;
+        queue = nil;
+        metal = nil;
+    }
+};
+
+struct Sample {
+    uint32_t rgba;
+    float depth;
+};
+static_assert(sizeof(Sample) == 8);
+
+std::mutex poolMutex;
+// Destroyed through device retirement or a drained scene transition. During
+// process exit, iOS reclaims a pool whose GPU state could not be confirmed.
+Pool *pool = nullptr;
+uint64_t lastTicket = 0;
+
+bool check(VkResult result, const char *operation) {
+    if (result == VK_SUCCESS) return true;
+    fprintf(stderr, "[M0b] %s failed (%d)\n", operation, result);
+    return false;
+}
+
+bool loadDriver(Pool &target, PFN_vkGetDeviceProcAddr getProc) {
+#define LOAD(field, name) \
+    target.driver.field = reinterpret_cast<PFN_##name>(getProc(target.device, #name)); \
+    if (!target.driver.field) { \
+        fprintf(stderr, "[M0b] Required Vulkan entry point %s missing\n", #name); \
+        return false; \
+    }
+    LOAD(createImage, vkCreateImage)
+    LOAD(destroyImage, vkDestroyImage)
+    LOAD(getImageMemoryRequirements, vkGetImageMemoryRequirements)
+    LOAD(allocateMemory, vkAllocateMemory)
+    LOAD(freeMemory, vkFreeMemory)
+    LOAD(bindImageMemory, vkBindImageMemory)
+    LOAD(createSemaphore, vkCreateSemaphore)
+    LOAD(destroySemaphore, vkDestroySemaphore)
+    LOAD(getSemaphoreCounterValue, vkGetSemaphoreCounterValue)
+    LOAD(waitSemaphores, vkWaitSemaphores)
+    LOAD(exportMetalObjects, vkExportMetalObjectsEXT)
+#undef LOAD
+    return true;
+}
+
+void exportMetal(Pool &target, void *objectInfo) {
+    VkExportMetalObjectsInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
+    info.pNext = objectInfo;
+    target.driver.exportMetalObjects(target.device, &info);
+}
+
+bool createImage(Pool &target, Image &output, VkFormat format, VkImageUsageFlags usage,
+                 MTLPixelFormat metalFormat, const VkPhysicalDeviceMemoryProperties &properties) {
+    VkExportMetalObjectCreateInfoEXT exportInfo{};
+    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    exportInfo.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.pNext = &exportInfo;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {target.width, target.height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!check(target.driver.createImage(target.device, &info, nullptr, &output.handle), "create slot image")) {
+        return false;
+    }
+
+    VkMemoryRequirements required{};
+    target.driver.getImageMemoryRequirements(target.device, output.handle, &required);
+    constexpr auto memoryMask = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    uint32_t memoryType = 0;
+    for (; memoryType < properties.memoryTypeCount; ++memoryType) {
+        if ((required.memoryTypeBits & (1u << memoryType)) &&
+            (properties.memoryTypes[memoryType].propertyFlags & memoryMask) == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            break;
+        }
+    }
+    if (memoryType == properties.memoryTypeCount) {
+        fprintf(stderr, "[M0b] No persistent device memory for image format %d\n", format);
+        return false;
+    }
+    VkMemoryAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation.allocationSize = required.size;
+    allocation.memoryTypeIndex = memoryType;
+    if (!check(target.driver.allocateMemory(target.device, &allocation, nullptr, &output.memory), "allocate slot image") ||
+        !check(target.driver.bindImageMemory(target.device, output.handle, output.memory, 0), "bind slot image")) {
+        return false;
+    }
+    VkExportMetalTextureInfoEXT textureInfo{};
+    textureInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
+    textureInfo.image = output.handle;
+    textureInfo.plane = VK_IMAGE_ASPECT_PLANE_0_BIT;
+    exportMetal(target, &textureInfo);
+    output.texture = textureInfo.mtlTexture;
+    if (!output.texture || output.texture.device != target.metal || output.texture.pixelFormat != metalFormat ||
+        output.texture.width != target.width || output.texture.height != target.height ||
+        output.texture.sampleCount != 1 || output.texture.storageMode == MTLStorageModeMemoryless ||
+        !(output.texture.usage & MTLTextureUsageShaderRead)) {
+        fprintf(stderr, "[M0b] Exported image %d cannot be sampled directly by Metal\n", format);
+        return false;
+    }
+    return true;
+}
+
+bool createTimeline(Pool &target, VkSemaphore &semaphore, id<MTLSharedEvent> __strong &event) {
+    VkExportMetalObjectCreateInfoEXT exportInfo{};
+    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    exportInfo.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT;
+    VkSemaphoreTypeCreateInfo timeline{};
+    timeline.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    timeline.pNext = &exportInfo;
+    timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    info.pNext = &timeline;
+    if (!check(target.driver.createSemaphore(target.device, &info, nullptr, &semaphore), "create slot timeline")) {
+        return false;
+    }
+    VkExportMetalSharedEventInfoEXT eventInfo{};
+    eventInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT;
+    eventInfo.semaphore = semaphore;
+    exportMetal(target, &eventInfo);
+    event = eventInfo.mtlSharedEvent;
+    uint64_t value = 0;
+    return event && event.signaledValue == 0 &&
+        check(target.driver.getSemaphoreCounterValue(target.device, semaphore, &value), "read initial slot timeline") &&
+        value == 0;
+}
+
+id<MTLComputePipelineState> buildPipeline(id<MTLDevice> device) {
+    NSString *source = @"#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct Sample { uint rgba; float depth; };\n"
+        "kernel void raySampleFrame(texture2d<float, access::read> color [[texture(0)]],\n"
+        "                           depth2d<float, access::read> solidDepth [[texture(1)]],\n"
+        "                           device Sample *samples [[buffer(0)]],\n"
+        "                           uint2 index [[thread_position_in_grid]],\n"
+        "                           uint2 grid [[threads_per_grid]]) {\n"
+        "    uint2 size = uint2(color.get_width(), color.get_height());\n"
+        "    uint2 point = (2 * index + 1) * size / (2 * grid);\n"
+        "    uint4 rgba = uint4(round(clamp(color.read(point), 0.0f, 1.0f) * 255.0f));\n"
+        "    samples[index.y * grid.x + index.x] = {rgba.x | (rgba.y << 8) | (rgba.z << 16) | (rgba.w << 24),\n"
+        "                                        solidDepth.read(point)};\n"
+        "}\n";
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion4_1;
+    MTL4LibraryDescriptor *libraryDescriptor = [MTL4LibraryDescriptor new];
+    libraryDescriptor.source = source;
+    libraryDescriptor.options = options;
+    id<MTLLibrary> library = [compiler newLibraryWithDescriptor:libraryDescriptor error:&error];
+    if (!library) {
+        fprintf(stderr, "[M0b] Metal library creation failed: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        return nil;
+    }
+    MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
+    function.library = library;
+    function.name = @"raySampleFrame";
+    MTL4ComputePipelineDescriptor *settings = [MTL4ComputePipelineDescriptor new];
+    settings.computeFunctionDescriptor = function;
+    id<MTLComputePipelineState> pipeline = [compiler newComputePipelineStateWithDescriptor:settings
+        compilerTaskOptions:nil error:&error];
+    if (!pipeline) {
+        fprintf(stderr, "[M0b] Metal pipeline creation failed: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+    }
+    return pipeline;
+}
+
+bool initializePool(Pool &target, VkPhysicalDevice physicalDevice,
+                    PFN_vkGetPhysicalDeviceMemoryProperties getMemoryProperties) {
+    VkExportMetalDeviceInfoEXT deviceInfo{};
+    deviceInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT;
+    exportMetal(target, &deviceInfo);
+    target.metal = deviceInfo.mtlDevice;
+    if (![target.metal supportsFamily:MTLGPUFamilyMetal4]) {
+        fprintf(stderr, "[M0b] Exported Vulkan device does not support Metal 4\n");
+        return false;
+    }
+    target.queue = [target.metal newMTL4CommandQueue];
+    target.pipeline = buildPipeline(target.metal);
+    if (!target.queue || !target.pipeline) return false;
+
+    VkPhysicalDeviceMemoryProperties properties{};
+    getMemoryProperties(physicalDevice, &properties);
+    const MTLPixelFormat metalDepth = target.depthFormat == VK_FORMAT_D32_SFLOAT ?
+        MTLPixelFormatDepth32Float : MTLPixelFormatDepth32Float_Stencil8;
+    NSMutableSet *events = [NSMutableSet setWithCapacity:2 * target.slots.size()];
+    for (Slot &slot : target.slots) {
+        if (!createImage(target, slot.color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                         MTLPixelFormatRGBA8Unorm, properties) ||
+            !createImage(target, slot.depth, target.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                         metalDepth, properties) ||
+            !createTimeline(target, slot.ready, slot.readyEvent) ||
+            !createTimeline(target, slot.released, slot.releaseEvent)) {
+            return false;
+        }
+        [events addObject:slot.readyEvent];
+        [events addObject:slot.releaseEvent];
+    }
+    if (events.count != 2 * target.slots.size()) {
+        fprintf(stderr, "[M0b] Slot timelines aliased unexpectedly\n");
+        return false;
+    }
+    fprintf(stderr, "[M0b] Created %zu Metal 4 slots for %ux%u RGBA8Unorm + %s, generation=%llu mode=%u\n",
+            target.slots.size(), target.width, target.height,
+            metalDepth == MTLPixelFormatDepth32Float ? "Depth32Float" : "Depth32Float_Stencil8",
+            (unsigned long long)target.generation, target.mode);
+    return true;
+}
+
+Frame *findFrame(Slot &slot, uint64_t ticket) {
+    if (slot.current.id == ticket) return &slot.current;
+    if (slot.previous.id == ticket) return &slot.previous;
+    return nullptr;
+}
+
+bool hasProducerCompleted(const Slot &slot, const Frame &frame) {
+    return frame.producerValue == 0 || slot.readyEvent.signaledValue >= frame.producerValue;
+}
+
+bool hasConsumerCompleted(const Slot &slot, const Frame &frame) {
+    return !frame.consumerQueued || (frame.consumerComplete && slot.releaseEvent.signaledValue >= frame.readyValue);
+}
+
+void reap(Pool &target) {
+    for (Slot &slot : target.slots) {
+        for (Frame *frame : {&slot.previous, &slot.current}) {
+            if (!frame->id || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame)) continue;
+            if (frame->consumerQueued || (frame->aborted && (frame->producerValue || frame->recordingDiscarded))) {
+                *frame = {};
+            }
+        }
+    }
+}
+
+bool hasTrackedWork(Pool &target, bool includeUnsubmitted) {
+    if (target.uncertain) return true;
+    for (const Slot &slot : target.slots) {
+        for (const Frame *frame : {&slot.current, &slot.previous}) {
+            if (!frame->id) continue;
+            if (includeUnsubmitted || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error, double gpuMs) {
+    std::lock_guard lock(poolMutex);
+    if (!pool) return;
+    for (Slot &slot : pool->slots) {
+        Frame *frame = findFrame(slot, ticket);
+        if (!frame) continue;
+        frame->consumerComplete = true;
+        if (error) {
+            pool->disabled = true;
+            fprintf(stderr, "[M0b] Metal frame %llu failed: %s\n", (unsigned long long)ticket,
+                    error.localizedDescription.UTF8String ?: "unknown");
+            return;
+        }
+
+        const Sample *samples = static_cast<const Sample *>(readback.contents);
+        float minimum = 1.0f;
+        float maximum = 0.0f;
+        unsigned clear = 0;
+        uint32_t colorHash = 2166136261u;
+        for (unsigned i = 0; i < sampleCount; ++i) {
+            const float depth = samples[i].depth;
+            if (!std::isfinite(depth) || depth < 0.0f || depth > 1.0f) {
+                pool->disabled = true;
+                fprintf(stderr, "[M0b] Frame %llu invalid depth at sample %u (%g), stopping capture\n",
+                        (unsigned long long)ticket, i, depth);
+                return;
+            }
+            if (depth == 0.0f) ++clear;
+            minimum = std::min(minimum, depth);
+            maximum = std::max(maximum, depth);
+            colorHash = (colorHash ^ samples[i].rgba) * 16777619u;
+        }
+        const uint64_t completed = ++pool->completed;
+        if (completed <= 6 || completed % 120 == 0) {
+            fprintf(stderr, "[M0b] Frame %llu Metal samples=%u color=%08x D32=[%.7g,%.7g] clear=%u near-center=%.7g GPU=%.3f ms release-wait=%llu\n",
+                    (unsigned long long)ticket, sampleCount, colorHash, minimum, maximum, clear,
+                    samples[(sampleGrid / 2) * sampleGrid + sampleGrid / 2].depth, gpuMs,
+                    (unsigned long long)frame->waitedRelease);
+        }
+        if (std::isfinite(gpuMs) && gpuMs > 0.0) {
+            pool->gpuSamples[pool->gpuSampleCount++] = gpuMs;
+            if (pool->gpuSampleCount == pool->gpuSamples.size()) {
+                auto &times = pool->gpuSamples;
+                std::sort(times.begin(), times.end());
+                fprintf(stderr, "[M0b] Metal-only GPU sample P95=%.3f ms n=%zu completed=%llu reused=%llu pending-wait=%llu skipped=%llu abandoned=%llu\n",
+                        times[times.size() * 95 / 100 - 1], times.size(), (unsigned long long)completed,
+                        (unsigned long long)pool->reused, (unsigned long long)pool->pendingReuse,
+                        (unsigned long long)pool->saturated, (unsigned long long)pool->abandoned);
+                pool->gpuSampleCount = 0;
+            }
+        }
+        return;
+    }
+}
+
+bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
+    if (target.mode == waitMode) {
+        VkSemaphoreWaitInfo wait{};
+        wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &slot.ready;
+        wait.pValues = &frame.readyValue;
+        if (!check(target.driver.waitSemaphores(target.device, &wait, producerTimeoutNs), "wait for producer diagnostic")) {
+            return false;
+        }
+    }
+    id<MTLBuffer> readback = [target.metal newBufferWithLength:sampleCount * sizeof(Sample)
+        options:MTLResourceStorageModeShared];
+    id<MTL4CommandAllocator> allocator = [target.metal newCommandAllocator];
+    id<MTL4CommandBuffer> commands = [target.metal newCommandBuffer];
+    MTL4ArgumentTableDescriptor *argumentDescriptor = [MTL4ArgumentTableDescriptor new];
+    argumentDescriptor.maxBufferBindCount = 1;
+    argumentDescriptor.maxTextureBindCount = 2;
+    NSError *error = nil;
+    id<MTL4ArgumentTable> arguments = [target.metal newArgumentTableWithDescriptor:argumentDescriptor error:&error];
+    MTLResidencySetDescriptor *residencyDescriptor = [MTLResidencySetDescriptor new];
+    residencyDescriptor.initialCapacity = 3;
+    id<MTLResidencySet> residency = [target.metal newResidencySetWithDescriptor:residencyDescriptor error:&error];
+    if (!readback || !allocator || !commands || !arguments || !residency) {
+        fprintf(stderr, "[M0b] Metal frame allocation failed: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        return false;
+    }
+    // A missing shader write leaves a NaN in the depth word.
+    std::memset(readback.contents, 0xff, readback.length);
+    [residency addAllocation:readback];
+    [residency addAllocation:slot.color.texture];
+    [residency addAllocation:slot.depth.texture];
+    [residency commit];
+    [arguments setAddress:readback.gpuAddress atIndex:0];
+    [arguments setTexture:slot.color.texture.gpuResourceID atIndex:0];
+    [arguments setTexture:slot.depth.texture.gpuResourceID atIndex:1];
+    [commands beginCommandBufferWithAllocator:allocator];
+    [commands useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    if (!encoder) {
+        [commands endCommandBuffer];
+        return false;
+    }
+    [encoder setComputePipelineState:target.pipeline];
+    [encoder setArgumentTable:arguments];
+    [encoder dispatchThreads:MTLSizeMake(sampleGrid, sampleGrid, 1) threadsPerThreadgroup:MTLSizeMake(sampleGrid, sampleGrid, 1)];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    const uint64_t ticket = frame.id;
+    NSArray *inFlight = @[target.queue, target.pipeline, commands, allocator, arguments, residency,
+                          slot.color.texture, slot.depth.texture, slot.readyEvent, slot.releaseEvent, readback];
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        NSError *completionError = feedback.error;
+        const double gpuMs = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000;
+        // Dispatch avoids taking poolMutex from inside the Metal commit call.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            (void)inFlight.count;
+            recordFeedback(ticket, readback, completionError, gpuMs);
+        });
+    }];
+    const id<MTL4CommandBuffer> batch[] = {commands};
+    [target.queue waitForEvent:slot.readyEvent value:frame.readyValue];
+    [target.queue commit:batch count:1 options:options];
+    [target.queue signalEvent:slot.releaseEvent value:frame.readyValue];
+    frame.consumerQueued = true;
+    slot.releaseValue = frame.readyValue;
+    return true;
+}
+
+void observeSignal(Pool &target, const VkSemaphoreSubmitInfo &signal, VkResult result, bool allowMetal) {
+    for (Slot &slot : target.slots) {
+        Frame &frame = slot.current;
+        if (!frame.id || signal.semaphore != slot.ready ||
+            (signal.value != frame.depthDoneValue && signal.value != frame.readyValue)) continue;
+
+        if (result != VK_SUCCESS) {
+            target.disabled = true;
+            target.uncertain = true;
+            fprintf(stderr, "[M0b] Vulkan submit uncertain for frame %llu value %llu (%d)\n",
+                    (unsigned long long)frame.id, (unsigned long long)signal.value, result);
+            return;
+        }
+        frame.producerValue = std::max(frame.producerValue, signal.value);
+        slot.initialized = true;
+        if (signal.value == frame.readyValue && !frame.aborted && !frame.consumerQueued) {
+            if (!allowMetal || target.disabled || !submitConsumer(target, slot, frame)) {
+                frame.aborted = true;
+                ++target.abandoned;
+                if (allowMetal) target.disabled = true;
+                fprintf(stderr, "[M0b] Frame %llu kept as Vulkan-only work\n", (unsigned long long)frame.id);
+            }
+        }
+        return;
+    }
+}
+
+} // namespace
+
+bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGetDeviceProcAddr getDeviceProcAddr,
+    PFN_vkGetPhysicalDeviceMemoryProperties getMemoryProperties, uint32_t mode, uint64_t generation,
+    VkFormat colorFormat, VkFormat depthFormat, uint32_t width, uint32_t height, RAYM0bFrameTicket *out) {
+    if (!out || !device || !physicalDevice || !getDeviceProcAddr || !getMemoryProperties ||
+        (mode != pipelineMode && mode != waitMode) || !width || !height ||
+        colorFormat != VK_FORMAT_R8G8B8A8_UNORM ||
+        (depthFormat != VK_FORMAT_D32_SFLOAT && depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT)) return false;
+
+    @autoreleasepool {
+        std::lock_guard lock(poolMutex);
+        if (pool) {
+            reap(*pool);
+            if (pool->device != device || pool->generation != generation || pool->mode != mode ||
+                pool->width != width || pool->height != height || pool->depthFormat != depthFormat) {
+                if (hasTrackedWork(*pool, true)) return false;
+                delete pool;
+                pool = nullptr;
+            }
+        }
+        if (!pool) {
+            pool = new (std::nothrow) Pool{};
+            if (!pool) return false;
+            pool->device = device;
+            pool->generation = generation;
+            pool->mode = mode;
+            pool->width = width;
+            pool->height = height;
+            pool->depthFormat = depthFormat;
+            pool->disabled = !loadDriver(*pool, getDeviceProcAddr) || !initializePool(*pool, physicalDevice, getMemoryProperties);
+            if (pool->disabled) {
+                pool->clearResources();
+                fprintf(stderr, "[M0b] Shared frame initialization failed, using Vulkan presentation\n");
+            }
+        }
+        if (pool->disabled) return false;
+
+        for (size_t i = 0; i < pool->slots.size(); ++i) {
+            const size_t index = (pool->nextSlot + i) % pool->slots.size();
+            Slot &slot = pool->slots[index];
+            if (slot.previous.id || (slot.current.id && !slot.current.consumerQueued)) continue;
+            if (slot.current.id) {
+                // The previous producer was accepted, and the independent Metal queue owns the release.
+                // A single successor can wait for that release without holding a CPU thread.
+                slot.previous = slot.current;
+            }
+            if (slot.releaseValue) {
+                ++pool->reused;
+                if (slot.releaseEvent.signaledValue < slot.releaseValue) {
+                    ++pool->pendingReuse;
+                    if (pool->pendingReuse <= 6) {
+                        fprintf(stderr, "[M0b] Slot %zu reuse waits for pending Metal release %llu\n", index,
+                                (unsigned long long)slot.releaseValue);
+                    }
+                }
+            }
+            const uint64_t depthDone = ++slot.nextValue;
+            const uint64_t ready = ++slot.nextValue;
+            slot.current = {};
+            slot.current.id = ++lastTicket;
+            slot.current.depthDoneValue = depthDone;
+            slot.current.readyValue = ready;
+            slot.current.waitedRelease = slot.releaseValue;
+            pool->nextSlot = (index + 1) % pool->slots.size();
+            *out = {slot.current.id, slot.color.handle, slot.depth.handle, slot.ready, slot.released,
+                    depthDone, ready, slot.releaseValue, !slot.initialized};
+            return true;
+        }
+        ++pool->saturated;
+        return false;
+    }
+}
+
+void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
+    std::lock_guard lock(poolMutex);
+    if (!pool || !ticket) return;
+    for (Slot &slot : pool->slots) {
+        Frame *frame = findFrame(slot, ticket);
+        if (!frame || frame->consumerQueued) continue;
+        if (!frame->aborted) ++pool->abandoned;
+        frame->aborted = true;
+        frame->recordingDiscarded |= recordingDiscarded;
+        return;
+    }
+}
+
+void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result,
+                              bool allowMetal, uint64_t activeGeneration) {
+    @autoreleasepool {
+        std::lock_guard lock(poolMutex);
+        if (!pool) return;
+        allowMetal = allowMetal && pool->generation == activeGeneration;
+        for (uint32_t index = 0; index < count; ++index) {
+            const VkSubmitInfo2 &submit = submits[index];
+            for (uint32_t signal = 0; signal < submit.signalSemaphoreInfoCount; ++signal) {
+                observeSignal(*pool, submit.pSignalSemaphoreInfos[signal], result, allowMetal);
+            }
+        }
+    }
+}
+
+bool RAYM0bFrameDrainComplete(void) {
+    std::unique_lock lock(poolMutex, std::try_to_lock);
+    return lock.owns_lock() && (!pool || !hasTrackedWork(*pool, false));
+}
+
+bool RAYM0bFrameRetireDevice(VkDevice device) {
+    std::lock_guard lock(poolMutex);
+    if (!pool || pool->device != device) return true;
+    reap(*pool);
+    if (hasTrackedWork(*pool, true)) {
+        pool->disabled = true;
+        fprintf(stderr, "[M0b] Retaining device with unresolved frame work, restart required\n");
+        return false;
+    }
+    delete pool;
+    pool = nullptr;
+    return true;
+}

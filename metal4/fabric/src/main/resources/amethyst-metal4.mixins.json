@@ -3,5 +3,5 @@
   "minVersion": "0.8",
   "package": "dev.amethyst.metal4.mixin",
   "compatibilityLevel": "JAVA_25",
-  "client": ["GameRendererMixin"]
+  "client": ["GameRendererMixin", "LevelRendererMixin"]
 }

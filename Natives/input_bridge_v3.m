@@ -34,7 +34,9 @@ static void (*sdlMouseMotion)(bool, float, float);
 static void (*sdlMouseButton)(int, bool);
 static void (*sdlMouseWheel)(float, float);
 static bool (*vulkanSetActive)(bool);
+static void (*vulkanWillResignActive)(void);
 static void (*vulkanEnterBackground)(void);
+static void (*vulkanConfigureM0b)(const char *);
 
 static void RAYSDLGrabChanged(bool grabbed) {
     if (isGrabbing != grabbed) {
@@ -89,7 +91,9 @@ BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error) {
         return NO;
     }
     vulkanSetActive = setActive;
+    vulkanWillResignActive = dlsym(shim, "RAYVulkanWillResignActive");
     vulkanEnterBackground = enterBackground;
+    vulkanConfigureM0b = dlsym(shim, "RAYVulkanConfigureM0b");
     if (!vulkanSetActive(view.window.windowScene.activationState == UISceneActivationStateForegroundActive)) {
         *error = @"Reopen the launcher to restart Vulkan after a background timeout.";
         return NO;
@@ -106,12 +110,17 @@ BOOL RAYMinecraft26SetSceneActive(BOOL active) {
         sdlResize();
         sdlFocus(true);
     } else {
-        vulkanSetActive(false);
+        if (vulkanWillResignActive) vulkanWillResignActive();
+        else vulkanSetActive(false);
         CallbackBridge_pauseGameIfNeed();
         sdlFocus(false);
         return YES;
     }
     return vulkanSetActive(true);
+}
+
+void RAYMinecraft26ConfigureM0b(NSString *mode) {
+    if (vulkanConfigureM0b) vulkanConfigureM0b(mode.UTF8String);
 }
 
 void RAYMinecraft26EnterBackground(void) {

@@ -147,7 +147,7 @@ build_jna() {
 
 build_moltenvk() {
     local framework='MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK'
-    tar -xf "$archive" -C "$tmp" "$framework" MoltenVK/LICENSE
+    tar -xf "$archive" -C "$tmp" "$framework" MoltenVK/LICENSE MoltenVK/MoltenVK/include
     # The shim opens the official image by absolute path. Keep its install name.
     cp "$tmp/$framework" "$stage_dir/libMoltenVK.dylib"
     chmod u+w "$stage_dir/libMoltenVK.dylib"
@@ -155,10 +155,18 @@ build_moltenvk() {
 }
 
 build_vulkan_shim() {
+    local native="$repo_dir/Natives/runtime26" headers="$tmp/MoltenVK/MoltenVK/include"
+    local -a includes=(-I"$jdk/include" -I"$jdk/include/darwin" -I"$headers")
+    xcrun --sdk macosx clang -std=gnu11 -Wall -Wextra -Werror "${includes[@]}" \
+        "$repo_dir/scripts/test_vulkan_shim.c" -o "$tmp/vulkan-shim-test"
+    "$tmp/vulkan-shim-test"
     "$clang" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fvisibility=hidden \
-        -I"$jdk/include" -I"$jdk/include/darwin" -I"$repo_dir/Natives/external/mesa" \
+        -std=gnu11 -Wall -Wextra -Werror "${includes[@]}" \
+        -c "$native/vulkan-shim.c" -o "$tmp/vulkan-shim.o"
+    "$clangxx" -target "arm64-apple-ios$min_ios" -isysroot "$sdk" -O2 -fvisibility=hidden \
+        -std=c++17 -fobjc-arc -Wall -Wextra -Werror "${includes[@]}" -framework Foundation -framework Metal \
         -dynamiclib -install_name @rpath/libRAYVulkan.dylib \
-        "$repo_dir/Natives/runtime26/vulkan-shim.c" -o "$stage_dir/libRAYVulkan.dylib"
+        "$tmp/vulkan-shim.o" "$native/m0b-frame.mm" "$native/m0b-lifecycle.mm" -o "$stage_dir/libRAYVulkan.dylib"
 }
 
 verify_library() {
@@ -211,8 +219,10 @@ verify_library libMoltenVK.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr vkExp
     vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
     vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle
 verify_library libRAYVulkan.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr \
+    vkCreateInstance vkDestroyInstance vkCreateDevice vkDestroyDevice \
     vkAcquireNextImageKHR vkAcquireNextImage2KHR vkQueueSubmit vkQueueSubmit2 vkQueueSubmit2KHR \
     vkQueuePresentKHR vkQueueWaitIdle vkDeviceWaitIdle RAYVulkanInitialize RAYVulkanSetActive RAYVulkanEnterBackground \
+    RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort \
     Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive Java_net_kdt_pojavlaunch_SceneGate_awaitForeground
 verify_library libSDL3.dylib SDL_Vulkan_CreateSurface SDL_GetWindowProperties RAYSDL_AttachView
 verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options_set_include_callbacks
