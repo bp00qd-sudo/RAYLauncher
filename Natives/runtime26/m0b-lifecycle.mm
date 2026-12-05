@@ -110,6 +110,7 @@ void prepareMarker(const std::shared_ptr<Device> &device, const std::shared_ptr<
                         status->scheduled.store(true);
                     }];
                     [marker.buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+                        (void)scratch.length;
                         if (buffer.status == MTLCommandBufferStatusCompleted) {
                             status->scheduled.store(true);
                         } else {

@@ -48,6 +48,7 @@ static pthread_cond_t stateChanged = PTHREAD_COND_INITIALIZER;
 enum { M0B_OFF, M0B_BASELINE, M0B_PIPELINE, M0B_WAIT };
 enum { DRIVER_DRAIN_NS = 80000000, M0B_DRAIN_NS = 300000000 };
 static _Atomic unsigned m0bMode;
+static _Atomic bool m0bVerifyReuse;
 static _Atomic(VkInstance) m0bInstance;
 static _Atomic(VkDevice) m0bDevice;
 static VkPhysicalDevice m0bPhysicalDevice;
@@ -56,12 +57,13 @@ static bool m0bMarkersCommitted;
 static uint64_t m0bMarkerGeneration;
 static int64_t m0bDrainDeadline;
 
-EXPORT void RAYVulkanConfigureM0b(const char *value) {
+EXPORT void RAYVulkanConfigureM0b(const char *value, bool verifyReuse) {
     unsigned mode = M0B_OFF;
     if (strcmp(value, "baseline") == 0) mode = M0B_BASELINE;
     if (strcmp(value, "pipeline") == 0) mode = M0B_PIPELINE;
     if (strcmp(value, "wait") == 0) mode = M0B_WAIT;
     atomic_store(&m0bMode, mode);
+    atomic_store(&m0bVerifyReuse, mode == M0B_PIPELINE && verifyReuse);
     if (mode != M0B_OFF) fprintf(stderr, "[M0b] Requested mode %s\n", value);
 }
 
@@ -498,7 +500,7 @@ EXPORT bool RAYVulkanM0bBegin(int colorFormat, int depthFormat, int width, int h
         driver.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
     RAYM0bFrameTicket ticket = {0};
     bool begun = memoryProperties && RAYM0bFrameBegin(m0bPhysicalDevice, device, driver.vkGetDeviceProcAddr,
-        memoryProperties, mode, current >> 32, (VkFormat)colorFormat, (VkFormat)depthFormat,
+        memoryProperties, atomic_load(&m0bVerifyReuse), mode, current >> 32, (VkFormat)colorFormat, (VkFormat)depthFormat,
         (uint32_t)width, (uint32_t)height, &ticket);
     if (begun) {
         const uint64_t encoded[] = { ticket.id, (uint64_t)(uintptr_t)ticket.color, (uint64_t)(uintptr_t)ticket.depth,

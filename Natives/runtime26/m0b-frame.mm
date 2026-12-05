@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -18,6 +20,8 @@ namespace {
 constexpr uint32_t pipelineMode = 2;
 constexpr uint32_t waitMode = 3;
 constexpr uint64_t producerTimeoutNs = 50 * NSEC_PER_MSEC;
+constexpr int64_t reuseHoldNs = 90 * NSEC_PER_MSEC;
+constexpr int64_t reuseObserveNs = 8 * NSEC_PER_MSEC;
 constexpr unsigned sampleGrid = 8;
 constexpr unsigned sampleCount = sampleGrid * sampleGrid;
 
@@ -67,6 +71,17 @@ struct Driver {
     PFN_vkExportMetalObjectsEXT exportMetalObjects = nullptr;
 };
 
+struct ReuseTest {
+    id<MTLSharedEvent> gate;
+    id<MTLSharedEvent> ready;
+    id<MTLSharedEvent> released;
+    VkSemaphore releaseSemaphore = VK_NULL_HANDLE;
+    uint64_t heldValue = 0;
+    uint64_t heldTicket = 0;
+    std::atomic<bool> gateOpened{false};
+    bool observationQueued = false;
+};
+
 struct Pool {
     VkDevice device = VK_NULL_HANDLE;
     Driver driver;
@@ -89,6 +104,8 @@ struct Pool {
     size_t gpuSampleCount = 0;
     bool disabled = false;
     bool uncertain = false;
+    bool verifyReuse = false;
+    std::shared_ptr<ReuseTest> reuseTest;
 
     ~Pool() {
         clearResources();
@@ -121,6 +138,7 @@ std::mutex poolMutex;
 // process exit, iOS reclaims a pool whose GPU state could not be confirmed.
 Pool *pool = nullptr;
 uint64_t lastTicket = 0;
+bool reuseTestStarted = false;
 
 bool check(VkResult result, const char *operation) {
     if (result == VK_SUCCESS) return true;
@@ -362,6 +380,77 @@ bool hasTrackedWork(Pool &target, bool includeUnsubmitted) {
     return false;
 }
 
+bool openReuseGate(ReuseTest &test) {
+    if (test.gateOpened.exchange(true)) return false;
+    test.gate.signaledValue = 1;
+    return true;
+}
+
+id<MTLSharedEvent> startReuseTest(Pool &target, const Slot &slot, const Frame &frame) {
+    if (!target.verifyReuse || reuseTestStarted) return nil;
+    reuseTestStarted = true;
+    auto test = std::make_shared<ReuseTest>();
+    test->gate = [target.metal newSharedEvent];
+    if (!test->gate) {
+        fprintf(stderr, "[M0b] Reuse verification unavailable: Metal test event creation failed\n");
+        return nil;
+    }
+    test->ready = slot.readyEvent;
+    test->released = slot.releaseEvent;
+    test->releaseSemaphore = slot.released;
+    test->heldValue = frame.readyValue;
+    test->heldTicket = frame.id;
+    target.reuseTest = test;
+
+    fprintf(stderr, "[M0b] Reuse verification holding Metal read of frame %llu for up to 90 ms\n",
+            (unsigned long long)test->heldTicket);
+    // The timeout can release the independent test event while Vulkan or the
+    // render thread is stalled. Neither slot timeline is signaled by the host.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, reuseHoldNs), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (openReuseGate(*test)) {
+            fprintf(stderr, "[M0b] Reuse verification inconclusive: timed out before observing a pending successor\n");
+        }
+    });
+    return test->gate;
+}
+
+void observeReuseTest(Pool &target, const Slot &slot, const Frame &frame, const VkSubmitInfo2 &submit) {
+    auto test = target.reuseTest;
+    if (!test || test->observationQueued || test->gateOpened.load() || test->releaseSemaphore != slot.released ||
+        test->heldValue != frame.waitedRelease) return;
+    test->observationQueued = true;
+
+    const bool hasReleaseWait = submit.waitSemaphoreInfoCount && std::any_of(submit.pWaitSemaphoreInfos,
+        submit.pWaitSemaphoreInfos + submit.waitSemaphoreInfoCount, [&](const VkSemaphoreSubmitInfo &wait) {
+            return wait.semaphore == test->releaseSemaphore && wait.value == test->heldValue &&
+                (wait.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) != 0;
+        });
+    if (!hasReleaseWait) {
+        if (openReuseGate(*test)) {
+            fprintf(stderr, "[M0b] Reuse verification FAIL: successor frame %llu omitted its Metal release wait\n",
+                    (unsigned long long)frame.id);
+        }
+        return;
+    }
+
+    const uint64_t ticket = frame.id;
+    const uint64_t depthDone = frame.depthDoneValue;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, reuseObserveNs), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const uint64_t ready = test->ready.signaledValue;
+        const uint64_t released = test->released.signaledValue;
+        if (!openReuseGate(*test)) return;
+        if (ready >= depthDone || released >= test->heldValue) {
+            fprintf(stderr, "[M0b] Reuse verification FAIL: frame %llu progressed with the Metal read held (ready=%llu released=%llu)\n",
+                    (unsigned long long)ticket, (unsigned long long)ready, (unsigned long long)released);
+        } else if (ready < test->heldValue) {
+            fprintf(stderr, "[M0b] Reuse verification inconclusive: Vulkan has not completed the held frame\n");
+        } else {
+            fprintf(stderr, "[M0b] Reuse verification PASS: frame %llu depth copy stayed blocked before value %llu while frame %llu Metal read was held\n",
+                    (unsigned long long)ticket, (unsigned long long)depthDone, (unsigned long long)test->heldTicket);
+        }
+    });
+}
+
 void recordFeedback(uint64_t ticket, id<MTLBuffer> readback, NSError *error, double gpuMs) {
     std::lock_guard lock(poolMutex);
     if (!pool) return;
@@ -481,6 +570,9 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     }];
     const id<MTL4CommandBuffer> batch[] = {commands};
     [target.queue waitForEvent:slot.readyEvent value:frame.readyValue];
+    if (id<MTLSharedEvent> testGate = startReuseTest(target, slot, frame)) {
+        [target.queue waitForEvent:testGate value:1];
+    }
     [target.queue commit:batch count:1 options:options];
     [target.queue signalEvent:slot.releaseEvent value:frame.readyValue];
     frame.consumerQueued = true;
@@ -488,7 +580,8 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     return true;
 }
 
-void observeSignal(Pool &target, const VkSemaphoreSubmitInfo &signal, VkResult result, bool allowMetal) {
+void observeSignal(Pool &target, const VkSubmitInfo2 &submit, const VkSemaphoreSubmitInfo &signal,
+                   VkResult result, bool allowMetal) {
     for (Slot &slot : target.slots) {
         Frame &frame = slot.current;
         if (!frame.id || signal.semaphore != slot.ready ||
@@ -503,6 +596,9 @@ void observeSignal(Pool &target, const VkSemaphoreSubmitInfo &signal, VkResult r
         }
         frame.producerValue = std::max(frame.producerValue, signal.value);
         slot.initialized = true;
+        if (signal.value == frame.depthDoneValue && target.verifyReuse) {
+            observeReuseTest(target, slot, frame, submit);
+        }
         if (signal.value == frame.readyValue && !frame.aborted && !frame.consumerQueued) {
             if (!allowMetal || target.disabled || !submitConsumer(target, slot, frame)) {
                 frame.aborted = true;
@@ -518,7 +614,7 @@ void observeSignal(Pool &target, const VkSemaphoreSubmitInfo &signal, VkResult r
 } // namespace
 
 bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGetDeviceProcAddr getDeviceProcAddr,
-    PFN_vkGetPhysicalDeviceMemoryProperties getMemoryProperties, uint32_t mode, uint64_t generation,
+    PFN_vkGetPhysicalDeviceMemoryProperties getMemoryProperties, bool verifyReuse, uint32_t mode, uint64_t generation,
     VkFormat colorFormat, VkFormat depthFormat, uint32_t width, uint32_t height, RAYM0bFrameTicket *out) {
     if (!out || !device || !physicalDevice || !getDeviceProcAddr || !getMemoryProperties ||
         (mode != pipelineMode && mode != waitMode) || !width || !height ||
@@ -545,6 +641,7 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
             pool->width = width;
             pool->height = height;
             pool->depthFormat = depthFormat;
+            pool->verifyReuse = verifyReuse && mode == pipelineMode;
             pool->disabled = !loadDriver(*pool, getDeviceProcAddr) || !initializePool(*pool, physicalDevice, getMemoryProperties);
             if (pool->disabled) {
                 pool->clearResources();
@@ -611,7 +708,7 @@ void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkRe
         for (uint32_t index = 0; index < count; ++index) {
             const VkSubmitInfo2 &submit = submits[index];
             for (uint32_t signal = 0; signal < submit.signalSemaphoreInfoCount; ++signal) {
-                observeSignal(*pool, submit.pSignalSemaphoreInfos[signal], result, allowMetal);
+                observeSignal(*pool, submit, submit.pSignalSemaphoreInfos[signal], result, allowMetal);
             }
         }
     }
@@ -619,7 +716,12 @@ void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkRe
 
 bool RAYM0bFrameDrainComplete(void) {
     std::unique_lock lock(poolMutex, std::try_to_lock);
-    return lock.owns_lock() && (!pool || !hasTrackedWork(*pool, false));
+    if (!lock.owns_lock()) return false;
+    if (!pool) return true;
+    if (pool->reuseTest && openReuseGate(*pool->reuseTest)) {
+        fprintf(stderr, "[M0b] Reuse verification stopped during scene drain\n");
+    }
+    return !hasTrackedWork(*pool, false);
 }
 
 bool RAYM0bFrameRetireDevice(VkDevice device) {

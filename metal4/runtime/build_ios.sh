@@ -202,11 +202,11 @@ verify_library() {
 
 source "$script_dir/build_providers.sh"
 ffi_prefix="$build_dir/ffi-install"
+build_moltenvk
+build_vulkan_shim
 build_libffi
 build_lwjgl
 build_jna
-build_moltenvk
-build_vulkan_shim
 build_providers
 verify_library liblwjgl.dylib JNI_OnLoad \
     Java_org_lwjgl_system_MemoryUtil_ngetPageSize Java_org_lwjgl_system_MemoryUtil_ngetCacheLineSize \

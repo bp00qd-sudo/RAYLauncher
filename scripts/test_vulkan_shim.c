@@ -20,9 +20,9 @@ bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadline) {
 bool RAYM0bLifecycleCaptureAllowed(void) { return false; }
 void RAYM0bLifecycleDisableCapture(const char *reason) { (void)reason; }
 bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDeviceProcAddr lookup,
-        PFN_vkGetPhysicalDeviceMemoryProperties memory, uint32_t mode, uint64_t generation, VkFormat color,
+        PFN_vkGetPhysicalDeviceMemoryProperties memory, bool verifyReuse, uint32_t mode, uint64_t generation, VkFormat color,
         VkFormat depth, uint32_t width, uint32_t height, RAYM0bFrameTicket *ticket) {
-    (void)physical; (void)device; (void)lookup; (void)memory; (void)mode; (void)generation;
+    (void)physical; (void)device; (void)lookup; (void)memory; (void)verifyReuse; (void)mode; (void)generation;
     (void)color; (void)depth; (void)width; (void)height; (void)ticket;
     return false;
 }
@@ -130,7 +130,7 @@ static void testNegotiation(void) {
     driver.vkCreateDevice = fakeCreateDevice;
     driver.vkDestroyDevice = fakeDestroyDevice;
     driver.vkDestroyInstance = fakeDestroyInstance;
-    RAYVulkanConfigureM0b("baseline");
+    RAYVulkanConfigureM0b("baseline", false);
     assert(RAYVulkanSetActive(true));
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
     VkExportMetalObjectCreateInfoEXT export = { .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
@@ -163,7 +163,7 @@ static void testNegotiation(void) {
     supportMaintenance = false;
     assert(vkCreateDevice(fakePhysical, &deviceInfo, NULL, &device) == VK_SUCCESS && !atomic_load(&m0bDevice));
     vkDestroyInstance(instance, NULL);
-    RAYVulkanConfigureM0b("off");
+    RAYVulkanConfigureM0b("off", false);
     assert(RAYVulkanSetActive(false));
 }
 

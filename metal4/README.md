@@ -62,6 +62,8 @@ gradle -p metal4/fabric check build
 
 `baseline` 观察附件和后台排空。`pipeline` 和 `wait` 额外复制 OIT 前的世界深度和 3D HUD 前的世界颜色，分别用 GPU 事件等待和 CPU 等生产方完成两种方式交给 Metal 4。游戏由原 Vulkan 交换链呈现。采集日志记录实际格式、投影、颜色校验值、深度样本和槽位回收。测试时保留 `Documents/Logs` 中各模式的 `.log`，并附固定景物的截图。以同场景、同分辨率和相同 Metal HUD 状态在前台运行 `baseline` 与 `pipeline`，用 Metal trace 对照 GPU P95，日志中的 Metal-only P95 用于定位消费阶段。
 
+单独验证槽位竞争时，在 `pipeline` 外同时加 `-Dray.m0b.verifyReuse=true`。这一轮会短暂延迟首次 Metal 读取。采集日志应记录后继深度写入在释放前等待，以及释放后继续执行。测速时去掉这个参数。
+
 在 `pipeline` 下测试快速切换、锁屏、加载中切换和旋转。复核 Vulkan 队列已调度、原 present 和离屏采集均已完成，返回后能继续渲染、存档和触控。M1 的独占 Metal 呈现、后续 Native MRT、轻量阴影与 Iris `final` 使用各自的验收场景。
 
 ## MSL 4.1 真机对照

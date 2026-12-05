@@ -36,7 +36,7 @@ static void (*sdlMouseWheel)(float, float);
 static bool (*vulkanSetActive)(bool);
 static void (*vulkanWillResignActive)(void);
 static void (*vulkanEnterBackground)(void);
-static void (*vulkanConfigureM0b)(const char *);
+static void (*vulkanConfigureM0b)(const char *, bool);
 
 static void RAYSDLGrabChanged(bool grabbed) {
     if (isGrabbing != grabbed) {
@@ -119,8 +119,8 @@ BOOL RAYMinecraft26SetSceneActive(BOOL active) {
     return vulkanSetActive(true);
 }
 
-void RAYMinecraft26ConfigureM0b(NSString *mode) {
-    if (vulkanConfigureM0b) vulkanConfigureM0b(mode.UTF8String);
+void RAYMinecraft26ConfigureM0b(NSString *mode, BOOL verifyReuse) {
+    if (vulkanConfigureM0b) vulkanConfigureM0b(mode.UTF8String, verifyReuse);
 }
 
 void RAYMinecraft26EnterBackground(void) {
