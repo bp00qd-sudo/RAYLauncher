@@ -922,10 +922,11 @@ void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
     }
 }
 
-void RAYM0bFrameSetEnhancement(uint64_t ticket, uint32_t mode, const float *worldToClip,
+void RAYM0bFrameSetEnhancement(uint64_t ticket, uint32_t mode, uint64_t worldFrame, const float *worldToClip,
                                const double *cameraPosition, const float *lightDirection) {
     if (mode < 1 || mode > 3 || !worldToClip || !cameraPosition || !lightDirection) return;
     RAYM0bCamera camera{};
+    camera.worldFrame = worldFrame;
     for (size_t column = 0; column < 4; ++column) {
         for (size_t row = 0; row < 4; ++row) {
             const float value = worldToClip[4 * column + row];

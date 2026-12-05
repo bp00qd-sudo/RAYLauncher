@@ -78,7 +78,7 @@ id<MTLTexture> newTexture(id<MTLDevice> device, NSUInteger width, NSUInteger hei
     _motion = newTexture(device, inputWidth, inputHeight, descriptor.motionTextureFormat,
                          _scaler.motionTextureUsage | computeInput, @"M0b temporal motion");
     _reactiveMask = newTexture(device, inputWidth, inputHeight, descriptor.reactiveMaskTextureFormat,
-                               _scaler.reactiveTextureUsage | computeInput, @"M0b temporal reactive mask");
+                               _scaler.reactiveMaskTextureUsage | computeInput, @"M0b temporal reactive mask");
     _depth = newTexture(device, inputWidth, inputHeight, depthFormat,
                         _scaler.depthTextureUsage | MTLTextureUsageRenderTarget, @"M0b temporal depth");
     _output = newTexture(device, descriptor.outputWidth, descriptor.outputHeight, descriptor.outputTextureFormat,

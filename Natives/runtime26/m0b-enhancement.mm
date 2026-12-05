@@ -99,7 +99,7 @@ id<MTLComputePipelineState> makePipeline(id<MTL4Compiler> compiler, id<MTLLibrar
     _motion = _temporal ? _temporal.motion : makeTexture(device, MTLPixelFormatRG16Float, inputWidth, inputHeight);
     _reactive = _temporal ? _temporal.reactiveMask : makeTexture(device, MTLPixelFormatR8Unorm, inputWidth, inputHeight);
     _visibility = makeTexture(device, MTLPixelFormatR8Unorm, inputWidth, inputHeight);
-    for (id<MTLTexture> &history : _history) {
+    for (id<MTLTexture> __strong &history : _history) {
         history = makeTexture(device, MTLPixelFormatRGBA16Float, inputWidth, inputHeight);
     }
     if (!_color || !_motion || !_reactive || !_visibility || !_history[0] || !_history[1]) {
@@ -122,7 +122,8 @@ id<MTLComputePipelineState> makePipeline(id<MTL4Compiler> compiler, id<MTLLibrar
     const simd_float4x4 clipToWorld = simd_inverse(camera.worldToClip);
     Uniforms uniforms{camera.worldToClip, clipToWorld, matrix_identity_float4x4,
                       simd_make_float4(camera.sun.x, camera.sun.y, camera.sun.z, 0)};
-    bool history = _temporal && _lastTicket && ticket == _lastTicket + 1;
+    bool history = _temporal && _lastTicket && ticket == _lastTicket + 1 &&
+        camera.worldFrame == _previousCamera.worldFrame + 1;
     if (history) {
         const simd_double3 translation = camera.position - _previousCamera.position;
         simd_float4x4 toPreviousWorld = matrix_identity_float4x4;

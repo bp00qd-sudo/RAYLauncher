@@ -26,7 +26,7 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device,
                       bool verifyReuse, uint32_t mode, uint64_t generation, VkFormat colorFormat, VkFormat depthFormat,
                       uint32_t width, uint32_t height, RAYM0bFrameTicket *out);
 void RAYM0bFrameAbort(uint64_t id, bool recordingDiscarded);
-void RAYM0bFrameSetEnhancement(uint64_t id, uint32_t mode, const float *worldToClip,
+void RAYM0bFrameSetEnhancement(uint64_t id, uint32_t mode, uint64_t worldFrame, const float *worldToClip,
                                const double *cameraPosition, const float *lightDirection);
 void RAYM0bFrameMarkHandoff(uint64_t id, VkCommandBuffer commands, bool afterCopy, uint64_t generation);
 void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result,

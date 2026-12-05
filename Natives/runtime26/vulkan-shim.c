@@ -536,10 +536,10 @@ EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer, bool a
     leaveDriver();
 }
 
-EXPORT void RAYVulkanM0bSetEnhancement(uint64_t id, uint32_t mode, const float *cameraToClip,
+EXPORT void RAYVulkanM0bSetEnhancement(uint64_t id, uint32_t mode, uint64_t worldFrame, const float *cameraToClip,
                                       const double *cameraPosition, const float *lightDirection) {
     if (!enterM0bDiagnostic(NULL)) return;
-    RAYM0bFrameSetEnhancement(id, mode, cameraToClip, cameraPosition, lightDirection);
+    RAYM0bFrameSetEnhancement(id, mode, worldFrame, cameraToClip, cameraPosition, lightDirection);
     leaveDriver();
 }
 

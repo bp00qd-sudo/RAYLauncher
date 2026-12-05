@@ -5,6 +5,7 @@ struct RAYM0bCamera {
     simd_float4x4 worldToClip;
     simd_double3 position;
     simd_float3 sun;
+    uint64_t worldFrame;
 };
 
 @interface RAYM0bEnhancement : NSObject

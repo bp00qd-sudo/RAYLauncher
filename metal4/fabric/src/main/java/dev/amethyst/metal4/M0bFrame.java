@@ -8,6 +8,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
@@ -21,6 +22,7 @@ import org.lwjgl.vulkan.VkImageMemoryBarrier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 
@@ -45,6 +47,8 @@ public final class M0bFrame {
     private static boolean measureHandoff = MODE.equals("pipeline") && Boolean.getBoolean("ray.m0b.measureHandoff")
         && !VERIFY_REUSE;
     private static int enhancementMode;
+    private static WeakReference<ClientLevel> enhancementLevel = new WeakReference<>(null);
+    private static long worldFrame;
     private static boolean hasEnhancementCamera;
     private static boolean eligible;
     private static boolean reachedDepth;
@@ -110,6 +114,14 @@ public final class M0bFrame {
         if (!enabled) return;
         endWorldFrame();
         Minecraft game = Minecraft.getInstance();
+        if (enhancementMode != 0) {
+            ++worldFrame;
+            if (enhancementLevel.get() != game.level) {
+                enhancementLevel = new WeakReference<>(game.level);
+                // The gap invalidates history even when a new dimension renders the next ticket.
+                ++worldFrame;
+            }
+        }
         if (panoramic || game.level == null || !game.gameRenderer.useImprovedTransparency()) return;
         try {
             // A selected pack may begin drawing partway through startup or a reload.
@@ -322,7 +334,8 @@ public final class M0bFrame {
 
     private static void setEnhancement(Ticket ticket) {
         try {
-            if (nativeSetEnhancement(ticket.id(), enhancementMode, CAMERA_MATRIX, CAMERA_POSITION, LIGHT_DIRECTION)) return;
+            if (nativeSetEnhancement(ticket.id(), enhancementMode, worldFrame,
+                    CAMERA_MATRIX, CAMERA_POSITION, LIGHT_DIRECTION)) return;
         } catch (UnsatisfiedLinkError ignored) {
             // The probe can continue capturing through earlier launcher builds.
         }
@@ -334,6 +347,7 @@ public final class M0bFrame {
     private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
     private static native void nativeAbort(long id, boolean recordingDiscarded);
     private static native boolean nativeMarkHandoff(long id, long commandBuffer, boolean afterCopy);
-    private static native boolean nativeSetEnhancement(long id, int mode, float[] cameraMatrix, double[] cameraPosition,
+    private static native boolean nativeSetEnhancement(long id, int mode, long worldFrame,
+                                                        float[] cameraMatrix, double[] cameraPosition,
                                                         float[] lightDirection);
 }
