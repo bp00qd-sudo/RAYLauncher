@@ -261,13 +261,14 @@ void collectHandoffTiming(Pool &target) {
         ++timing.resolved;
         const ClockSample &before = sample.before;
         const ClockSample &after = sample.after;
+        const auto [firstMarker, lastMarker] = std::minmax(producer[0], producer[1]);
         const double metalStartNs = sample.metalStartSeconds * NSEC_PER_SEC;
         const double metalEndNs = sample.metalEndSeconds * NSEC_PER_SEC;
         double copyEndNs = 0;
         // MoltenVK returns legacy Metal counters. Equal timestamps identify its CPU fallback.
         if (before.gpu && before.hostNs && before.hostNs < after.hostNs &&
-                before.gpu <= producer[0] && producer[0] < producer[1] && producer[1] <= after.gpu) {
-            const double fraction = (double)(producer[1] - before.gpu) / (after.gpu - before.gpu);
+                before.gpu <= firstMarker && firstMarker < lastMarker && lastMarker <= after.gpu) {
+            const double fraction = (double)(firstMarker - before.gpu) / (after.gpu - before.gpu);
             copyEndNs = before.hostNs + fraction * (after.hostNs - before.hostNs);
         }
         // Metal 4 feedback already reports the host time of GPU execution, in seconds.
@@ -889,14 +890,15 @@ void RAYM0bFrameMarkHandoff(uint64_t ticket, VkCommandBuffer commands, bool afte
             Frame &frame = slot.current;
             if (frame.id != ticket || frame.aborted) continue;
             if (afterCopy && frame.handoffSample && !frame.handoffEndRecorded) {
-                const uint32_t query = (uint32_t)(2 * (frame.handoffSample - 1) + 1);
+                const uint32_t query = (uint32_t)(2 * (frame.handoffSample - 1));
+                // MoltenVK's stage-counter blits wait on a Metal fence updated by the color copy.
                 timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
+                timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query + 1);
                 frame.handoffEndRecorded = true;
             } else if (!afterCopy && !frame.handoffSample && timing.recorded < handoffSampleCount) {
                 const uint32_t query = (uint32_t)(2 * timing.recorded);
                 timing.samples[timing.recorded].before = sampleClocks(pool->metal);
                 timing.reset(commands, timing.queryPool, query, 2);
-                timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
                 frame.handoffSample = ++timing.recorded;
             }
             return;

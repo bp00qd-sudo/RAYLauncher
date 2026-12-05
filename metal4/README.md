@@ -64,7 +64,7 @@ gradle -p metal4/fabric check build
 
 仅用 iPhone 测试时，两轮都加 `-Dray.m0b.benchmark=true`。沿用同一存档与视角，保持前台，不切菜单、不转屏，等待预热 15 秒和接下来的 960 帧，然后导出 `.log`。`[M0b Benchmark]` 记录两次呈现调用返回之间的间隔，以及 Vulkan 渲染到交换链 blit 的 GPU 时间。每四帧写一对 GPU 时间戳，查询失败时仍记录呈现调用间隔。独立 Metal 采样继续使用 `Metal-only GPU sample` 指标。完整的 Vulkan→Metal 跨队列交接需单独测量。
 
-直接测交接时安装支持采样的 IPA 和 JAR，使用 `-Dray.m0b=pipeline -Dray.m0b.measureHandoff=true`。进入世界后保持前台约 30 秒。预热 240 帧后，每四帧记录 Vulkan 颜色拷贝前后的 GPU 时间戳，通过同步采样换算为主机时间。Metal 4 完成回调提供就绪等待之后、读回命令缓冲的 GPU 起止时间。120 个样本均通过时，`[M0b Handoff]` 报告拷贝后标记到 Metal GPU 开始及完成的两项 P95。添加交接路径造成的整帧开销另用 `baseline` 和 `pipeline` 对照。
+直接测交接时安装支持采样的 IPA 和 JAR，使用 `-Dray.m0b=pipeline -Dray.m0b.measureHandoff=true`。进入世界后保持前台约 30 秒。预热 240 帧后，每四帧在 Vulkan 颜色拷贝后记录两个时间戳，要求它们有区分度以排除驱动的 CPU 计时回退。同步采样将最早的 GPU 标记换算为主机时间。Metal 4 完成回调提供就绪等待之后、读回命令缓冲的 GPU 起止时间。120 个样本均通过时，`[M0b Handoff]` 报告拷贝后标记到 Metal GPU 开始及完成的两项 P95。添加交接路径造成的整帧开销另用 `baseline` 和 `pipeline` 对照。
 
 单独验证槽位竞争时，在 `pipeline` 外同时加 `-Dray.m0b.verifyReuse=true`。进入世界后保持前台与屏幕方向稳定，等至少 240 次读回完成。诊断会短暂延迟一帧 Metal 读取。日志先记录后继帧的深度写入等待槽位释放，随后在该帧完成 Metal 读回时记录 `Reuse verification PASS`。测速时去掉这个参数。
 
