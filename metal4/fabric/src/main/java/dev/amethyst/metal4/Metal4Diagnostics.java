@@ -30,7 +30,7 @@ public final class Metal4Diagnostics implements ClientModInitializer {
             long input = 0x123456789abcdef0L;
             boolean passed = nativeProbeXor(input) == (input ^ JNI_MASK);
             LOGGER.info("[AmethystM0a] Native ABI no-op (passed={})", passed);
-            M0bFrame.initialize();
+            if (!M1Surface.isActive()) M0bFrame.initialize();
         } catch (LinkageError | SecurityException | IllegalCallerException error) {
             LOGGER.info("[AmethystM0a] Native JNI unavailable ({})", error.toString());
         }

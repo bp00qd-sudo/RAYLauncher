@@ -15,7 +15,7 @@ fi
 library="$out/libamethyst_metal4.dylib"
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=27.0 -O2 \
     -Wall -Wextra -Werror -I"$root/Natives" -dynamiclib "$script_dir/m0a/JniDiagnostics.c" \
-    "$script_dir/m0b/JniCapture.c" \
+    "$script_dir/m0b/JniCapture.c" "$script_dir/m0b/JniPresent.c" \
     -install_name @rpath/libamethyst_metal4.dylib -o "$library"
 [[ "$(xcrun lipo -archs "$library")" == arm64 ]]
 build="$(xcrun vtool -show-build "$library")"

@@ -37,6 +37,18 @@ static bool (*vulkanSetActive)(bool);
 static void (*vulkanWillResignActive)(void);
 static void (*vulkanEnterBackground)(void);
 static void (*vulkanConfigureM0b)(const char *, bool);
+static void (*vulkanConfigureM1)(const char *);
+static NSString *const m1SafeStartKey = @"ray.m1.safeStart";
+
+static void RAYM1Restart(void) {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:m1SafeStartKey];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+            showDialog(@"Vulkan restart required",
+                       @"Close Amethyst in the app switcher and reopen it to use Vulkan presentation.");
+        }
+    });
+}
 
 static void RAYSDLGrabChanged(bool grabbed) {
     if (isGrabbing != grabbed) {
@@ -94,6 +106,9 @@ BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error) {
     vulkanWillResignActive = dlsym(shim, "RAYVulkanWillResignActive");
     vulkanEnterBackground = enterBackground;
     vulkanConfigureM0b = dlsym(shim, "RAYVulkanConfigureM0b");
+    vulkanConfigureM1 = dlsym(shim, "RAYVulkanConfigureM1");
+    void (*setMetalHost)(void *, void (*)(void)) = dlsym(shim, "RAYVulkanM1SetHost");
+    if (setMetalHost) setMetalHost((__bridge void *)view.layer, RAYM1Restart);
     if (!vulkanSetActive(view.window.windowScene.activationState == UISceneActivationStateForegroundActive)) {
         *error = @"Reopen the launcher to restart Vulkan after a background timeout.";
         return NO;
@@ -121,6 +136,18 @@ BOOL RAYMinecraft26SetSceneActive(BOOL active) {
 
 void RAYMinecraft26ConfigureM0b(NSString *mode, BOOL verifyReuse) {
     if (vulkanConfigureM0b) vulkanConfigureM0b(mode.UTF8String, verifyReuse);
+}
+
+NSString *RAYMinecraft26ConfigureM1(NSString *mode) {
+    if (!vulkanConfigureM1) return @"off";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:m1SafeStartKey]) {
+        [defaults removeObjectForKey:m1SafeStartKey];
+        NSLog(@"[M1] Safe launch selected Vulkan after a presentation failure");
+        mode = @"off";
+    }
+    vulkanConfigureM1(mode.UTF8String);
+    return mode;
 }
 
 void RAYMinecraft26EnterBackground(void) {

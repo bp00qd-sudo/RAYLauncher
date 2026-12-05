@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 public final class M0bTiming {
     private static final Logger LOGGER = LoggerFactory.getLogger("amethyst-metal4");
     private static final String MODE = System.getProperty("ray.m0b", "off");
-    private static final boolean REQUESTED = Boolean.getBoolean("ray.m0b.benchmark");
+    private static final boolean REQUESTED = Boolean.getBoolean("ray.m0b.benchmark") || Boolean.getBoolean("ray.m1.benchmark");
     private static final int SAMPLE_EVERY = 4;
     private static final int FRAME_COUNT = 960;
     private static final int QUERY_COUNT = 2 * FRAME_COUNT / SAMPLE_EVERY;
@@ -31,6 +31,7 @@ public final class M0bTiming {
 
     private static boolean finished;
     private static boolean captureRecorded;
+    private static boolean scaledCaptureRecorded;
     private static boolean recordingFrame;
     private static boolean collecting;
     private static boolean waitingForQueries;
@@ -42,16 +43,26 @@ public final class M0bTiming {
     private static int height;
     private static int frames;
     private static int capturedFrames;
+    private static int scaledFrames;
     private static int queryCount;
     private static float timestampPeriod;
     private static GpuQueryPool queryPool;
     private static CommandEncoder timestampEncoder;
+    private static String benchmarkMode;
+    private static String benchmarkTag;
+    private static boolean metalPresentation;
 
     private M0bTiming() {}
 
     public static void beforeRender(Minecraft game) {
         if (!REQUESTED || finished) return;
-        if (!(MODE.equals("baseline") || MODE.equals("pipeline")) || Boolean.getBoolean("ray.m0b.verifyReuse")) {
+        if (benchmarkMode == null) {
+            metalPresentation = M1Surface.isActive();
+            benchmarkMode = metalPresentation ? M1Surface.modeName() : MODE;
+            benchmarkTag = metalPresentation ? "[M1 Benchmark]" : "[M0b Benchmark]";
+        }
+        if (!metalPresentation && (!(MODE.equals("baseline") || MODE.equals("pipeline")) ||
+                Boolean.getBoolean("ray.m0b.verifyReuse"))) {
             LOGGER.warn("[M0b Benchmark] Use baseline or pipeline with slot reuse verification disabled");
             finished = true;
             return;
@@ -64,15 +75,16 @@ public final class M0bTiming {
         boolean missedPresent = recordingFrame;
         recordingFrame = false;
         captureRecorded = false;
+        scaledCaptureRecorded = false;
         int frameWidth = game.getWindow().getWidth();
         int frameHeight = game.getWindow().getHeight();
         boolean eligible = game.level != null && !game.isPaused() && game.isWindowActive()
-            && game.windowSurface().isAcquired() && game.gameRenderer.useImprovedTransparency()
+            && game.windowSurface().isAcquired() && (metalPresentation || game.gameRenderer.useImprovedTransparency())
             && frameWidth > 0 && frameHeight > 0;
         if (!eligible || missedPresent || width != frameWidth || height != frameHeight
                 || (lastPresent != 0 && now - lastPresent > PRESENT_GAP_NS)) {
             if (collecting) {
-                LOGGER.warn("[M0b Benchmark] Run interrupted after {} frames. Restart and keep the world in the foreground", frames);
+                LOGGER.warn("{} Run interrupted after {} frames. Restart and keep the world in the foreground", benchmarkTag, frames);
                 finish();
                 return;
             }
@@ -100,6 +112,11 @@ public final class M0bTiming {
         captureRecorded = collecting && recordingFrame;
     }
 
+    static void recordMetalCapture(boolean scaled) {
+        captureRecorded = collecting && recordingFrame;
+        scaledCaptureRecorded = captureRecorded && scaled;
+    }
+
     public static void beforeSubmit() {
         if (timestampEncoder == null) return;
         try {
@@ -120,13 +137,19 @@ public final class M0bTiming {
         if (collecting) {
             presentIntervals[frames++] = now - lastPresent;
             if (captureRecorded) ++capturedFrames;
+            if (scaledCaptureRecorded) ++scaledFrames;
         }
         lastPresent = now;
         if (frames == FRAME_COUNT) {
             Arrays.sort(presentIntervals);
-            LOGGER.info("[M0b Benchmark] mode={} presentReturnIntervalMs p50={} p95={} n={} captureRecordedFrames={}",
-                MODE, milliseconds(percentile(presentIntervals, 50)), milliseconds(percentile(presentIntervals, 95)),
-                frames, capturedFrames);
+            LOGGER.info("{} mode={} presentReturnIntervalMs p50={} p95={} n={} captureRecordedFrames={}",
+                benchmarkTag, benchmarkMode, milliseconds(percentile(presentIntervals, 50)),
+                milliseconds(percentile(presentIntervals, 95)), frames, capturedFrames);
+            if (metalPresentation) {
+                LOGGER.info("[M1 Benchmark] mode={} scaledCaptureFrames={} fullResolutionCaptureFrames={} skippedFrames={}",
+                    benchmarkMode, scaledFrames, capturedFrames - scaledFrames, frames - capturedFrames);
+                M1Surface.setBenchmark(false);
+            }
             waitingForQueries = true;
             queryDeadline = now + QUERY_TIMEOUT_NS;
             nextQueryPoll = now + QUERY_POLL_NS;
@@ -138,7 +161,7 @@ public final class M0bTiming {
         try {
             if (!(device.createCommandEncoder() instanceof FrontendCommandEncoder frontend)
                     || !(frontend.backend() instanceof VulkanCommandEncoder)) {
-                LOGGER.warn("[M0b Benchmark] Vulkan renderer unavailable");
+                LOGGER.warn("{} Vulkan renderer unavailable", benchmarkTag);
                 finish();
                 return;
             }
@@ -150,14 +173,15 @@ public final class M0bTiming {
             disableQueries(error);
         }
         collecting = true;
-        LOGGER.info("[M0b Benchmark] Started mode={} size={}x{} renderer={} vsync={} fpsLimit={} cadence={}",
-            MODE, width, height, device.getDeviceInfo().driverInfo(), game.options.enableVsync().get(),
+        if (metalPresentation) M1Surface.setBenchmark(true);
+        LOGGER.info("{} Started mode={} size={}x{} renderer={} vsync={} fpsLimit={} cadence={}",
+            benchmarkTag, benchmarkMode, width, height, device.getDeviceInfo().driverInfo(), game.options.enableVsync().get(),
             game.getFramerateLimitTracker().getFramerateLimit(), SAMPLE_EVERY);
     }
 
     private static void collectQueries(long now) {
         if (queryPool == null) {
-            LOGGER.warn("[M0b Benchmark] mode={} Vulkan GPU timestamps unavailable", MODE);
+            LOGGER.warn("{} mode={} Vulkan GPU timestamps unavailable", benchmarkTag, benchmarkMode);
             finish();
             return;
         }
@@ -177,12 +201,12 @@ public final class M0bTiming {
             if (available < spans.length && now < queryDeadline) return;
             if (positive == QUERY_COUNT / 2) {
                 Arrays.sort(spans);
-                LOGGER.info("[M0b Benchmark] mode={} vulkanRenderBlitGpuMs p50={} p95={} n={}", MODE,
+                LOGGER.info("{} mode={} vulkanRenderBlitGpuMs p50={} p95={} n={}", benchmarkTag, benchmarkMode,
                     milliseconds(percentile(spans, 50) * (double) timestampPeriod),
                     milliseconds(percentile(spans, 95) * (double) timestampPeriod), positive);
             } else {
-                LOGGER.warn("[M0b Benchmark] mode={} Vulkan GPU timestamps incomplete or invalid positive={} available={} expected={}",
-                    MODE, positive, available, QUERY_COUNT / 2);
+                LOGGER.warn("{} mode={} Vulkan GPU timestamps incomplete or invalid positive={} available={} expected={}",
+                    benchmarkTag, benchmarkMode, positive, available, QUERY_COUNT / 2);
             }
         } catch (RuntimeException | LinkageError error) {
             disableQueries(error);
@@ -199,11 +223,12 @@ public final class M0bTiming {
     }
 
     private static void disableQueries(Throwable error) {
-        LOGGER.warn("[M0b Benchmark] Vulkan GPU query failed", error);
+        LOGGER.warn("{} Vulkan GPU query failed", benchmarkTag, error);
         closeQueries();
     }
 
     private static void finish() {
+        if (metalPresentation && collecting && !waitingForQueries) M1Surface.setBenchmark(false);
         finished = true;
         closeQueries();
     }
@@ -215,7 +240,7 @@ public final class M0bTiming {
         try {
             old.close();
         } catch (RuntimeException | LinkageError error) {
-            LOGGER.warn("[M0b Benchmark] Vulkan GPU query cleanup failed", error);
+            LOGGER.warn("{} Vulkan GPU query cleanup failed", benchmarkTag, error);
         }
     }
 }

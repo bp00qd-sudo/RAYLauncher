@@ -13,6 +13,7 @@
 #include "vulkan/vulkan.h"
 #include "m0b-frame.h"
 #include "m0b-lifecycle.h"
+#include "m1-frame.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -49,6 +50,9 @@ enum { M0B_OFF, M0B_BASELINE, M0B_PIPELINE, M0B_WAIT };
 enum { DRIVER_DRAIN_NS = 80000000, M0B_DRAIN_NS = 300000000 };
 static _Atomic unsigned m0bMode;
 static _Atomic bool m0bVerifyReuse;
+static _Atomic unsigned m1Mode;
+static _Atomic bool m1OwnsPresentation;
+static void (*m1RestartHandler)(void);
 static _Atomic(VkInstance) m0bInstance;
 static _Atomic(VkDevice) m0bDevice;
 static VkPhysicalDevice m0bPhysicalDevice;
@@ -56,6 +60,33 @@ static VkPhysicalDevice m0bPhysicalDevice;
 static bool m0bMarkersCommitted;
 static uint64_t m0bMarkerGeneration;
 static int64_t m0bDrainDeadline;
+
+static bool tracksRendering(void) {
+    return atomic_load(&m0bMode) || atomic_load(&m1Mode);
+}
+
+EXPORT void RAYVulkanM1SetHost(void *layer, void (*restartHandler)(void)) {
+    m1RestartHandler = restartHandler;
+    RAYM1FrameSetLayer(layer);
+}
+
+EXPORT void RAYVulkanConfigureM1(const char *value) {
+    unsigned mode = 0;
+    if (strcmp(value, "copy") == 0) mode = 1;
+    if (strcmp(value, "bilinear") == 0) mode = 2;
+    if (strcmp(value, "spatial") == 0) mode = 3;
+    atomic_store(&m1Mode, mode);
+}
+
+void RAYVulkanM1RequireRestart(void) {
+    const uint64_t previous = atomic_fetch_or(&scene, RESTART_REQUIRED | CLOSED);
+    if (previous & RESTART_REQUIRED) return;
+    RAYM1FrameSetActive(false, previous >> 32);
+    pthread_mutex_lock(&stateMutex);
+    pthread_cond_broadcast(&stateChanged);
+    pthread_mutex_unlock(&stateMutex);
+    if (m1RestartHandler) m1RestartHandler();
+}
 
 EXPORT void RAYVulkanConfigureM0b(const char *value, bool verifyReuse) {
     unsigned mode = M0B_OFF;
@@ -167,7 +198,7 @@ static bool hasMetalExport(const void *chain, VkExportMetalObjectTypeFlagBitsEXT
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo *info,
                                                        const VkAllocationCallbacks *allocator, VkInstance *output) {
-    if (!atomic_load(&m0bMode) || atomic_load(&m0bInstance) || !info->pApplicationInfo ||
+    if (!tracksRendering() || atomic_load(&m0bInstance) || !info->pApplicationInfo ||
         info->pApplicationInfo->apiVersion < VK_API_VERSION_1_2 ||
         !containsExtension(info->enabledExtensionCount, info->ppEnabledExtensionNames, VK_KHR_SURFACE_EXTENSION_NAME)) {
         return driver.vkCreateInstance(info, allocator, output);
@@ -264,11 +295,12 @@ EXPORT bool RAYVulkanSetActive(bool active) {
     } while (!atomic_compare_exchange_weak(&scene, &current, next));
 
     if (active) {
-        if (atomic_load(&m0bMode)) RAYM0bLifecycleSetActive(next >> 32);
+        if (tracksRendering()) RAYM0bLifecycleSetActive(next >> 32);
         notifyWaiters();
     } else if (atomic_load(&m0bVerifyReuse)) {
         RAYM0bFrameCancelReuse(next >> 32);
     }
+    if (atomic_load(&m1OwnsPresentation)) RAYM1FrameSetActive(active, next >> 32);
     fprintf(stderr, "[Vulkan Shim] Scene %llu %s, %llu Vulkan calls in flight\n",
             (unsigned long long)(next >> 32), active ? "active" : "inactive",
             (unsigned long long)(next & CALL_COUNT_MASK));
@@ -307,12 +339,13 @@ static uint64_t waitForDriverCalls(int64_t deadline) {
 }
 
 EXPORT void RAYVulkanWillResignActive(void) {
-    if (!RAYVulkanSetActive(false) || !atomic_load(&m0bMode)) return;
+    if (!RAYVulkanSetActive(false) || !tracksRendering()) return;
     int64_t now = monotonicNanoseconds();
     m0bDrainDeadline = now + M0B_DRAIN_NS;
     uint64_t current = waitForDriverCalls(now + DRIVER_DRAIN_NS);
     m0bMarkerGeneration = current >> 32;
-    m0bMarkersCommitted = !(current & RESTART_REQUIRED) && RAYM0bLifecycleCommitMarkers(m0bMarkerGeneration);
+    m0bMarkersCommitted = !(current & RESTART_REQUIRED) &&
+        RAYM0bLifecycleCommitMarkers(m0bMarkerGeneration, (uint64_t)m0bDrainDeadline);
 }
 
 EXPORT void RAYVulkanEnterBackground(void) {
@@ -320,18 +353,22 @@ EXPORT void RAYVulkanEnterBackground(void) {
     uint64_t current = waitForDriverCalls(monotonicNanoseconds() + DRIVER_DRAIN_NS);
     if (!(current & RESTART_REQUIRED) && atomic_load(&m0bDevice)) {
         const uint64_t generation = current >> 32;
+        const bool metalOwner = atomic_load(&m1OwnsPresentation);
         bool drained = m0bMarkerGeneration == generation && m0bMarkersCommitted &&
-            RAYM0bLifecycleWaitForMarkers(generation, (uint64_t)m0bDrainDeadline);
-        while (drained && !RAYM0bFrameDrainComplete(false)) {
+            RAYM0bLifecycleWaitForMarkers(generation, (uint64_t)m0bDrainDeadline, metalOwner);
+        while (drained && !(metalOwner ? RAYM1FrameDrainComplete() : RAYM0bFrameDrainComplete(false))) {
             if (monotonicNanoseconds() >= m0bDrainDeadline) {
-                drained = RAYM0bFrameDrainComplete(true);
+                drained = metalOwner ? RAYM1FrameDrainComplete() : RAYM0bFrameDrainComplete(true);
                 break;
             }
             nanosleep(&(const struct timespec){ .tv_nsec = 1000000 }, NULL);
         }
         if (!drained) {
+            if (metalOwner && m1RestartHandler) m1RestartHandler();
             current = atomic_fetch_or(&scene, RESTART_REQUIRED) | RESTART_REQUIRED;
             fprintf(stderr, "[M0b] Scene %llu GPU drain incomplete, restart required\n", (unsigned long long)generation);
+        } else if (metalOwner) {
+            fprintf(stderr, "[M1] Scene %llu Vulkan and Metal presentation GPU work complete\n", (unsigned long long)generation);
         } else {
             fprintf(stderr, "[M0b] Scene %llu Metal queues scheduled, present and capture complete\n", (unsigned long long)generation);
         }
@@ -407,7 +444,7 @@ static bool registerQueues(VkDevice device, const VkDeviceCreateInfo *info) {
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
                                                      const VkAllocationCallbacks *allocator, VkDevice *output) {
     VkInstance instance = atomic_load(&m0bInstance);
-    if (!atomic_load(&m0bMode) || !instance || atomic_load(&m0bDevice) || !belongsToInstance(instance, physical)) {
+    if (!tracksRendering() || !instance || atomic_load(&m0bDevice) || !belongsToInstance(instance, physical)) {
         return driver.vkCreateDevice(physical, info, allocator, output);
     }
     const char *needed[] = { VK_EXT_METAL_OBJECTS_EXTENSION_NAME, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
@@ -454,11 +491,12 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, 
 EXPORT VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
     if (device && device == atomic_load(&m0bDevice)) {
         if (!enterDriver()) return;
-        if (!RAYM0bFrameRetireDevice(device) || !RAYM0bLifecycleForgetDevice(device)) {
+        if (!RAYM1FrameRetireDevice(device) || !RAYM0bFrameRetireDevice(device) || !RAYM0bLifecycleForgetDevice(device)) {
             RAYM0bLifecycleDisableCapture("retained Vulkan device while capture resources are in flight");
             leaveDriver();
             return;
         }
+        atomic_store(&m1OwnsPresentation, false);
         atomic_store(&m0bDevice, VK_NULL_HANDLE);
         driver.vkDestroyDevice(device, allocator);
         leaveDriver();
@@ -492,7 +530,7 @@ EXPORT bool RAYVulkanM0bBegin(int colorFormat, int depthFormat, int width, int h
     uint64_t current = atomic_load(&scene);
     VkDevice device = atomic_load(&m0bDevice);
     VkInstance instance = atomic_load(&m0bInstance);
-    if (mode < M0B_PIPELINE || !device || !instance || width <= 0 || height <= 0 ||
+    if (mode < M0B_PIPELINE || atomic_load(&m1OwnsPresentation) || !device || !instance || width <= 0 || height <= 0 ||
         !RAYM0bLifecycleCaptureAllowed()) return false;
     for (;;) {
         if (current & CLOSED) return false;
@@ -516,6 +554,76 @@ EXPORT bool RAYVulkanM0bBegin(int colorFormat, int depthFormat, int width, int h
 
 EXPORT void RAYVulkanM0bAbort(uint64_t id, bool recordingDiscarded) {
     RAYM0bFrameAbort(id, recordingDiscarded);
+}
+
+EXPORT void RAYVulkanM0bRecording(uint64_t id, uintptr_t commands, bool color, bool discarded) {
+    RAYM0bFrameRecording(id, commands, color, discarded);
+}
+
+EXPORT uint64_t RAYVulkanM1Create(uintptr_t window, uintptr_t deviceAddress) {
+    const unsigned mode = atomic_load(&m1Mode);
+    const VkDevice device = atomic_load(&m0bDevice);
+    const VkInstance instance = atomic_load(&m0bInstance);
+    if (!window || !mode || !device || device != (VkDevice)deviceAddress || !instance ||
+        atomic_load(&m1OwnsPresentation) || !RAYM0bLifecycleMetalOwnerReady()) return 0;
+    // Claim performs CPU-side setup only and never waits for UIKit.
+    uint64_t current = atomic_load(&scene);
+    for (;;) {
+        if (current & CLOSED) return 0;
+        if (atomic_compare_exchange_weak(&scene, &current, current + 1)) break;
+    }
+    PFN_vkGetPhysicalDeviceMemoryProperties memory = (PFN_vkGetPhysicalDeviceMemoryProperties)
+        driver.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties");
+    const bool claimed = RAYM1FrameClaim(device, m0bPhysicalDevice, driver.vkGetDeviceProcAddr,
+                                         memory, mode, current >> 32);
+    if (claimed) {
+        atomic_store(&m1OwnsPresentation, true);
+        current = atomic_load(&scene);
+        if (current & CLOSED) RAYM1FrameSetActive(false, current >> 32);
+        fprintf(stderr, "[M1] Metal owns presentation, requested mode=%u\n", mode);
+    }
+    leaveDriver();
+    return claimed ? 1 : 0;
+}
+
+EXPORT bool RAYVulkanM1Configure(uint64_t surface, int width, int height, int mode) {
+    return surface == 1 && width > 0 && height > 0 && mode > 0 &&
+        RAYM1FrameConfigure((uint32_t)width, (uint32_t)height, (uint32_t)mode);
+}
+
+EXPORT bool RAYVulkanM1Acquire(uint64_t surface, bool pace) {
+    return surface == 1 && RAYM1FrameAcquire(pace);
+}
+
+EXPORT bool RAYVulkanM1CanScale(uint64_t surface, int width, int height, int outWidth, int outHeight) {
+    return surface == 1 && width > 0 && height > 0 && outWidth > 0 && outHeight > 0 &&
+        !(atomic_load(&scene) & CLOSED) &&
+        RAYM1FrameCanScale((uint32_t)width, (uint32_t)height, (uint32_t)outWidth, (uint32_t)outHeight);
+}
+
+EXPORT bool RAYVulkanM1Begin(uint64_t surface, int width, int height, int mode, uint64_t values[5]) {
+    if (surface != 1 || width <= 0 || height <= 0 || mode < 1 || mode > 3 ||
+        !atomic_load(&m1OwnsPresentation)) return false;
+    uint64_t current = atomic_load(&scene);
+    for (;;) {
+        if (current & CLOSED) return false;
+        if (atomic_compare_exchange_weak(&scene, &current, current + 1)) break;
+    }
+    const bool recorded = RAYM1FrameBegin((uint32_t)width, (uint32_t)height, (uint32_t)mode, current >> 32, values);
+    leaveDriver();
+    return recorded;
+}
+
+EXPORT void RAYVulkanM1Abort(uint64_t surface, uint64_t ticket, bool discarded) {
+    if (surface == 1) RAYM1FrameAbort(ticket, discarded);
+}
+
+EXPORT void RAYVulkanM1SetBenchmark(uint64_t surface, bool active) {
+    if (surface == 1) RAYM1FrameSetBenchmark(active);
+}
+
+EXPORT void RAYVulkanM1Close(uint64_t surface) {
+    if (surface == 1) RAYM1FrameClose();
 }
 
 static bool enterM0bDiagnostic(uint64_t *generation) {
@@ -569,7 +677,9 @@ static VkResult submit2(PFN_vkQueueSubmit2 function, VkQueue queue, uint32_t cou
     if (!function) return VK_ERROR_INITIALIZATION_FAILED;
     if (!enterDriver()) return VK_ERROR_DEVICE_LOST;
     VkResult result = function(queue, count, submits, fence);
-    if (atomic_load(&m0bMode) >= M0B_PIPELINE && atomic_load(&m0bDevice)) {
+    if (atomic_load(&m1OwnsPresentation)) {
+        RAYM1FrameObserveSubmit(count, submits, result, atomic_load(&scene) >> 32);
+    } else if (atomic_load(&m0bMode) >= M0B_PIPELINE && atomic_load(&m0bDevice)) {
         uint64_t current = atomic_load(&scene);
         bool allowMetal = !(current & CLOSED) && RAYM0bLifecycleCaptureAllowed();
         RAYM0bFrameObserveSubmit(count, submits, result, allowMetal, current >> 32);

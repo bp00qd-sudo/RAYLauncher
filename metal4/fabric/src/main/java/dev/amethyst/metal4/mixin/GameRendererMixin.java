@@ -3,6 +3,7 @@ package dev.amethyst.metal4.mixin;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import dev.amethyst.metal4.M0bFrame;
 import dev.amethyst.metal4.M0bWorldScale;
+import dev.amethyst.metal4.M1Surface;
 import dev.amethyst.metal4.Metal4Diagnostics;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.state.GameRenderState;
@@ -24,6 +25,11 @@ public class GameRendererMixin {
     @Shadow @Final private GameRenderState gameRenderState;
     @Shadow @Final private RenderTarget hud3DTarget;
     @Unique private boolean amethyst$scaledHudDepth;
+
+    @Inject(method = "render()V", at = @At("HEAD"), require = 0)
+    private void amethyst$beginMetalFrame(CallbackInfo callback) {
+        M1Surface.beginFrame();
+    }
 
     @Inject(method = "render3dHud", at = @At("HEAD"), require = 0)
     private void amethyst$matchScaledHudDepth(CameraRenderState camera, PlayerRenderState player,

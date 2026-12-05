@@ -1,4 +1,6 @@
 #include "m0b-frame.h"
+#include "m1-frame.h"
+#import "m1-present.h"
 #import "m0b-enhancement.h"
 
 #import <Foundation/Foundation.h>
@@ -73,6 +75,8 @@ struct Frame {
     uint64_t readyValue = 0;
     uint64_t producerValue = 0;
     uint64_t waitedRelease = 0;
+    uintptr_t pendingDepth = 0;
+    uintptr_t pendingColor = 0;
     size_t handoffSample = 0;
     uint32_t enhancementMode = 0;
     RAYM0bCamera camera{};
@@ -505,7 +509,8 @@ bool hasConsumerCompleted(const Slot &slot, const Frame &frame, bool waitForFeed
 void reap(Pool &target, bool waitForFeedback = true) {
     for (Slot &slot : target.slots) {
         for (Frame *frame : {&slot.previous, &slot.current}) {
-            if (!frame->id || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame, waitForFeedback)) continue;
+            if (!frame->id || frame->pendingDepth || frame->pendingColor || !hasProducerCompleted(slot, *frame) ||
+                !hasConsumerCompleted(slot, *frame, waitForFeedback)) continue;
             if (frame->consumerQueued || (frame->aborted && (frame->producerValue || frame->recordingDiscarded))) {
                 *frame = {};
             }
@@ -818,6 +823,8 @@ void observeSignal(Pool &target, const VkSubmitInfo2 &submit, const VkSemaphoreS
             return;
         }
         frame.producerValue = std::max(frame.producerValue, signal.value);
+        if (signal.value == frame.depthDoneValue) frame.pendingDepth = 0;
+        if (signal.value == frame.readyValue) frame.pendingColor = 0;
         slot.initialized = true;
         if (signal.value == frame.depthDoneValue && target.verifyReuse && allowMetal) {
             observeReuseTest(target, slot, frame, submit);
@@ -935,6 +942,23 @@ void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
         frame->aborted = true;
         frame->recordingDiscarded |= recordingDiscarded;
         if (frame->handoffSample) pool->handoff->samples[frame->handoffSample - 1].completed = true;
+        return;
+    }
+}
+
+void RAYM0bFrameRecording(uint64_t ticket, uintptr_t commands, bool color, bool discarded) {
+    std::lock_guard lock(poolMutex);
+    if (!pool || !ticket || !commands) return;
+    for (Slot &slot : pool->slots) {
+        Frame *frame = findFrame(slot, ticket);
+        if (!frame) continue;
+        uintptr_t &pending = color ? frame->pendingColor : frame->pendingDepth;
+        if (!discarded) {
+            pending = commands;
+        } else if (pending == commands) {
+            pending = 0;
+            frame->recordingDiscarded |= !frame->pendingDepth && !frame->pendingColor;
+        }
         return;
     }
 }
@@ -1065,3 +1089,308 @@ bool RAYM0bFrameRetireDevice(VkDevice device) {
     pool = nullptr;
     return true;
 }
+
+namespace {
+
+enum class PresentState { Free, Recording, Published, Dropped, Uncertain };
+
+struct PresentSlot {
+    Image lowColor;
+    PresentState state = PresentState::Free;
+    uint64_t ticket = 0;
+    uint64_t value = 0;
+    uint64_t generation = 0;
+    uint32_t mode = 0;
+    bool aborted = false;
+    bool fullInitialized = false;
+    bool lowInitialized = false;
+};
+
+struct PresentPool {
+    Pool resources;
+    VkPhysicalDeviceMemoryProperties memory{};
+    std::array<PresentSlot, 2> slots;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t mode = 0;
+    bool allocated = false;
+    uint64_t busy = 0;
+
+    void clearImages() {
+        for (PresentSlot &slot : slots) {
+            if (slot.lowColor.handle) resources.driver.destroyImage(resources.device, slot.lowColor.handle, nullptr);
+            if (slot.lowColor.memory) resources.driver.freeMemory(resources.device, slot.lowColor.memory, nullptr);
+            slot = {};
+        }
+        id<MTLDevice> metal = resources.metal;
+        resources.clearResources();
+        resources.metal = metal;
+        allocated = false;
+    }
+
+    ~PresentPool() { clearImages(); }
+};
+
+std::mutex presentMutex;
+PresentPool *presentPool;
+uint64_t presentTicket;
+
+bool loadPresentDriver(Pool &target, PFN_vkGetDeviceProcAddr lookup) {
+    const VkDevice device = target.device;
+#define LOAD_PRESENT(member, name) \
+    target.driver.member = reinterpret_cast<PFN_##name>(lookup(device, #name)); \
+    if (!target.driver.member) return false
+    LOAD_PRESENT(createImage, vkCreateImage);
+    LOAD_PRESENT(destroyImage, vkDestroyImage);
+    LOAD_PRESENT(getImageMemoryRequirements, vkGetImageMemoryRequirements);
+    LOAD_PRESENT(allocateMemory, vkAllocateMemory);
+    LOAD_PRESENT(freeMemory, vkFreeMemory);
+    LOAD_PRESENT(bindImageMemory, vkBindImageMemory);
+    LOAD_PRESENT(createSemaphore, vkCreateSemaphore);
+    LOAD_PRESENT(destroySemaphore, vkDestroySemaphore);
+    LOAD_PRESENT(getSemaphoreCounterValue, vkGetSemaphoreCounterValue);
+    LOAD_PRESENT(exportMetalObjects, vkExportMetalObjectsEXT);
+#undef LOAD_PRESENT
+    return true;
+}
+
+bool reapPresent(PresentPool &target) {
+    bool allFree = true;
+    for (size_t i = 0; i < target.slots.size(); ++i) {
+        PresentSlot &frame = target.slots[i];
+        const Slot &slot = target.resources.slots[i];
+        if ((frame.state == PresentState::Published && slot.releaseEvent.signaledValue >= frame.value) ||
+            (frame.state == PresentState::Dropped && slot.readyEvent.signaledValue >= frame.value)) {
+            frame.state = PresentState::Free;
+        }
+        allFree &= frame.state == PresentState::Free;
+    }
+    return allFree;
+}
+
+bool allocatePresent(PresentPool &target, uint32_t width, uint32_t height, bool low) {
+    Pool &resources = target.resources;
+    resources.width = width;
+    resources.height = height;
+    NSMutableSet *events = [NSMutableSet setWithCapacity:4];
+    for (Slot &slot : resources.slots) {
+        if (!createImage(resources, slot.color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                         MTLPixelFormatRGBA8Unorm, target.memory) ||
+            !createTimeline(resources, slot.ready, slot.readyEvent)) return false;
+        slot.releaseEvent = [resources.metal newSharedEvent];
+        if (!slot.releaseEvent) return false;
+        [events addObject:slot.readyEvent];
+        [events addObject:slot.releaseEvent];
+    }
+    if (low) {
+        resources.width = width / 2;
+        resources.height = height / 2;
+        for (PresentSlot &slot : target.slots) {
+            if (!createImage(resources, slot.lowColor, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                             MTLPixelFormatRGBA8Unorm, target.memory)) return false;
+        }
+        resources.width = width;
+        resources.height = height;
+    }
+    return events.count == 4;
+}
+
+void dropPresent(uint64_t ticket) {
+    std::lock_guard lock(presentMutex);
+    if (!presentPool) return;
+    for (PresentSlot &frame : presentPool->slots) {
+        if (frame.ticket == ticket && frame.state == PresentState::Published) {
+            frame.state = PresentState::Dropped;
+            return;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" void RAYVulkanM1RequireRestart(void);
+
+void RAYM1PresentDropFrame(uint64_t ticket) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ dropPresent(ticket); });
+}
+
+void RAYM1PresentFailed(void) { RAYVulkanM1RequireRestart(); }
+
+bool RAYM1FrameClaim(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcAddr lookup,
+                     PFN_vkGetPhysicalDeviceMemoryProperties memory, uint32_t mode, uint64_t generation) {
+    @autoreleasepool {
+        std::lock_guard lock(presentMutex);
+        if (presentPool || !memory) return false;
+        auto target = std::make_unique<PresentPool>();
+        target->resources.device = device;
+        if (!loadPresentDriver(target->resources, lookup)) return false;
+        VkExportMetalDeviceInfoEXT info{};
+        info.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT;
+        exportMetal(target->resources, &info);
+        target->resources.metal = info.mtlDevice;
+        if (![target->resources.metal supportsFamily:MTLGPUFamilyMetal4]) return false;
+        memory(physical, &target->memory);
+        if (!allocatePresent(*target, 16, 16, mode > 1)) return false;
+        target->clearImages();
+        if (!RAYM1PresentClaim(target->resources.metal)) return false;
+        target->mode = mode;
+        presentPool = target.release();
+        RAYM1PresentSetActive(true, generation);
+        return true;
+    }
+}
+
+void RAYM1FrameSetLayer(void *layer) { RAYM1PresentSetLayer((__bridge CAMetalLayer *)layer); }
+void RAYM1FrameSetActive(bool active, uint64_t generation) { RAYM1PresentSetActive(active, generation); }
+bool RAYM1FrameAcquire(bool pace) { return RAYM1PresentAcquire(pace); }
+void RAYM1FrameSetBenchmark(bool active) { RAYM1PresentSetBenchmark(active); }
+
+bool RAYM1FrameConfigure(uint32_t width, uint32_t height, uint32_t mode) {
+    std::lock_guard lock(presentMutex);
+    if (!presentPool || !width || !height || mode != presentPool->mode) return false;
+    presentPool->width = width;
+    presentPool->height = height;
+    return true;
+}
+
+bool RAYM1FrameCanScale(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight) {
+    uint32_t mode;
+    {
+        std::lock_guard lock(presentMutex);
+        if (!presentPool || presentPool->width != outputWidth || presentPool->height != outputHeight ||
+            width != outputWidth / 2 || height != outputHeight / 2) return false;
+        mode = presentPool->mode;
+    }
+    return mode > 1 && RAYM1PresentCanScale(width, height, outputWidth, outputHeight, mode);
+}
+
+bool RAYM1FrameBegin(uint32_t width, uint32_t height, uint32_t mode, uint64_t generation, uint64_t values[5]) {
+    @autoreleasepool {
+        std::unique_lock lock(presentMutex);
+        if (!presentPool) return false;
+        PresentPool &target = *presentPool;
+        const bool low = mode > 1;
+        if (!mode || (low && mode != target.mode) || !target.width || !target.height ||
+            width != (low ? target.width / 2 : target.width) ||
+            height != (low ? target.height / 2 : target.height)) return false;
+        const bool allFree = reapPresent(target);
+        if (!target.allocated || target.resources.width != target.width || target.resources.height != target.height) {
+            if (!allFree) return false;
+            target.clearImages();
+            target.allocated = allocatePresent(target, target.width, target.height,
+                                              target.mode > 1 && target.width > 1 && target.height > 1);
+            if (!target.allocated) {
+                fprintf(stderr, "[M1] Could not create color slots for %ux%u\n", target.width, target.height);
+                lock.unlock();
+                RAYM1PresentFailed();
+                return false;
+            }
+        }
+        for (size_t i = 0; i < target.slots.size(); ++i) {
+            PresentSlot &frame = target.slots[i];
+            if (frame.state != PresentState::Free) continue;
+            Slot &slot = target.resources.slots[i];
+            frame.ticket = ++presentTicket;
+            frame.value = ++slot.nextValue;
+            frame.generation = generation;
+            frame.mode = mode;
+            frame.aborted = false;
+            frame.state = PresentState::Recording;
+            const Image &image = low ? frame.lowColor : slot.color;
+            const bool initialize = !(low ? frame.lowInitialized : frame.fullInitialized);
+            const uint64_t encoded[] = { frame.ticket, (uint64_t)(uintptr_t)image.handle,
+                (uint64_t)(uintptr_t)slot.ready, frame.value, initialize };
+            std::memcpy(values, encoded, sizeof(encoded));
+            return true;
+        }
+        if (++target.busy == 1 || target.busy % 120 == 0) {
+            fprintf(stderr, "[M1] Skipped capture, color slots busy (total=%llu)\n", (unsigned long long)target.busy);
+        }
+        return false;
+    }
+}
+
+void RAYM1FrameAbort(uint64_t ticket, bool discarded) {
+    std::lock_guard lock(presentMutex);
+    if (!presentPool) return;
+    for (PresentSlot &frame : presentPool->slots) {
+        if (frame.ticket != ticket || frame.state != PresentState::Recording) continue;
+        if (discarded) frame.state = PresentState::Free;
+        else frame.aborted = true;
+        return;
+    }
+}
+
+static void observePresentSignal(const VkSemaphoreSubmitInfo &signal, VkResult result, uint64_t generation) {
+    std::unique_lock lock(presentMutex);
+    if (!presentPool) return;
+    PresentPool &target = *presentPool;
+    for (size_t i = 0; i < target.slots.size(); ++i) {
+        PresentSlot &frame = target.slots[i];
+        Slot &slot = target.resources.slots[i];
+        if (frame.state != PresentState::Recording || signal.semaphore != slot.ready || signal.value != frame.value) continue;
+        if (result != VK_SUCCESS) {
+            frame.state = PresentState::Uncertain;
+            lock.unlock();
+            RAYM1PresentFailed();
+            return;
+        }
+        const bool low = frame.mode > 1;
+        (low ? frame.lowInitialized : frame.fullInitialized) = true;
+        if (frame.aborted || frame.generation != generation) {
+            frame.state = PresentState::Dropped;
+            return;
+        }
+        frame.state = PresentState::Published;
+        const uint64_t ticket = frame.ticket;
+        const uint64_t value = frame.value;
+        const uint32_t mode = frame.mode;
+        const uint32_t width = target.resources.width;
+        const uint32_t height = target.resources.height;
+        id<MTLTexture> color = low ? frame.lowColor.texture : slot.color.texture;
+        id<MTLSharedEvent> ready = slot.readyEvent;
+        id<MTLSharedEvent> released = slot.releaseEvent;
+        lock.unlock();
+        if (!RAYM1PresentPublish(color, ready, value, released, value, ticket, generation, width, height, mode)) {
+            dropPresent(ticket);
+        }
+        return;
+    }
+}
+
+void RAYM1FrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result, uint64_t generation) {
+    @autoreleasepool {
+        for (uint32_t i = 0; i < count; ++i) {
+            const VkSubmitInfo2 &submit = submits[i];
+            for (uint32_t j = 0; j < submit.signalSemaphoreInfoCount; ++j) {
+                observePresentSignal(submit.pSignalSemaphoreInfos[j], result, generation);
+            }
+        }
+    }
+}
+
+bool RAYM1FrameDrainComplete(void) {
+    {
+        std::unique_lock lock(presentMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        if (presentPool) {
+            reapPresent(*presentPool);
+            for (const PresentSlot &frame : presentPool->slots) {
+                // An unsubmitted CPU recording still owns its slot. It carries no GPU work.
+                if (frame.state != PresentState::Free && frame.state != PresentState::Recording) return false;
+            }
+        }
+    }
+    return RAYM1PresentDrainComplete();
+}
+
+bool RAYM1FrameRetireDevice(VkDevice device) {
+    std::lock_guard lock(presentMutex);
+    if (!presentPool || presentPool->resources.device != device) return true;
+    if (!reapPresent(*presentPool) || !RAYM1PresentDrainComplete()) return false;
+    delete presentPool;
+    presentPool = nullptr;
+    return true;
+}
+
+void RAYM1FrameClose(void) { RAYM1PresentSetActive(false, 0); }

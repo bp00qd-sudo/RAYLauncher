@@ -3,9 +3,11 @@
 #include "m0b-lifecycle.h"
 #include <vulkan/vulkan_metal.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <dispatch/dispatch.h>
 #include <memory>
 #include <mutex>
@@ -19,6 +21,7 @@
 namespace {
 
 constexpr size_t presentFenceCount = 16;
+constexpr uint64_t markerPreparationNs = 30000000;
 
 enum class FenceState { Free, Reserved, Pending };
 
@@ -29,12 +32,14 @@ struct PresentFence {
 
 struct MarkerStatus {
     std::atomic<bool> scheduled{false};
+    std::atomic<bool> completed{false};
     std::atomic<bool> failed{false};
 };
 
 struct Marker {
     id<MTLCommandBuffer> buffer = nil;
     std::shared_ptr<MarkerStatus> status;
+    uint64_t preparedAtNs = 0;
 };
 
 struct Queue {
@@ -61,6 +66,7 @@ struct Device {
 };
 
 std::mutex lifecycleMutex;
+std::condition_variable markerPrepared;
 std::shared_ptr<Device> currentDevice;
 bool foreground = false;
 uint64_t activeGeneration = 0;
@@ -82,6 +88,12 @@ void markPresentGap(const std::shared_ptr<Device> &device, const char *reason) {
         device->presentGap = true;
     }
     disableCapture(device, reason);
+}
+
+uint64_t monotonicNs() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
 
 // Called with the state lock held. The worker may block allocating a command
@@ -113,6 +125,7 @@ void prepareMarker(const std::shared_ptr<Device> &device, const std::shared_ptr<
                         (void)scratch.length;
                         if (buffer.status == MTLCommandBufferStatusCompleted) {
                             status->scheduled.store(true);
+                            status->completed.store(true);
                         } else {
                             status->failed.store(true);
                         }
@@ -121,9 +134,15 @@ void prepareMarker(const std::shared_ptr<Device> &device, const std::shared_ptr<
                     marker.buffer = nil;
                 }
             }
-            std::lock_guard lock(lifecycleMutex);
-            trackedQueue->preparing = false;
-            if (currentDevice == trackedDevice) trackedQueue->prepared = std::move(marker);
+            {
+                std::lock_guard lock(lifecycleMutex);
+                trackedQueue->preparing = false;
+                if (currentDevice == trackedDevice) {
+                    marker.preparedAtNs = monotonicNs();
+                    trackedQueue->prepared = std::move(marker);
+                }
+            }
+            markerPrepared.notify_all();
         }
     });
 }
@@ -161,12 +180,6 @@ bool hasPresentFence(const VkPresentInfoKHR *info) {
         if (next->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) return true;
     }
     return false;
-}
-
-uint64_t monotonicNs() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec;
 }
 
 } // namespace
@@ -337,39 +350,72 @@ void RAYM0bLifecycleSetActive(uint64_t generation) {
     for (const auto &queue : currentDevice->queues) prepareMarker(currentDevice, queue);
 }
 
-bool RAYM0bLifecycleCommitMarkers(uint64_t generation) {
+bool RAYM0bLifecycleCommitMarkers(uint64_t generation, uint64_t deadlineNs) {
     if (!pthread_main_np()) return false;
-    std::shared_ptr<Device> device;
+    const uint64_t preparationDeadline = std::min(deadlineNs, monotonicNs() + markerPreparationNs);
     std::vector<Marker> markers;
     {
-        std::lock_guard lock(lifecycleMutex);
-        if (!foreground || generation < activeGeneration) return false;
+        std::unique_lock lock(lifecycleMutex);
+        if (generation < activeGeneration) return false;
+        const auto device = currentDevice;
+        if (!foreground) return !device || (device->markerGeneration == generation && !device->submittedMarkers.empty());
         foreground = false;
-        device = currentDevice;
         if (!device) return true;
-        bool ready = !device->queues.empty() && !device->queueGap;
-        for (const auto &queue : device->queues) ready &= queue->prepared.buffer != nil;
-        if (ready) {
-            for (const auto &queue : device->queues) {
-                markers.push_back(std::move(queue->prepared));
-                queue->prepared = {};
-            }
-            device->submittedMarkers = markers;
-            device->markerGeneration = generation;
+        const auto queues = device->queues;
+        if (queues.empty() || device->queueGap) {
+            fprintf(stderr, "[Vulkan Lifecycle] Scene %llu has incomplete queue marker coverage\n",
+                    static_cast<unsigned long long>(generation));
+            return false;
         }
+        std::vector<bool> retried(queues.size());
+        // Command buffer allocation may block if the Metal queue is full. The
+        // waiting thread uses a single deadline and never allocates on UIKit.
+        for (;;) {
+            if (currentDevice != device || device->queueGap || generation < activeGeneration || foreground ||
+                device->queues.size() != queues.size()) {
+                fprintf(stderr, "[Vulkan Lifecycle] Scene %llu queue coverage changed during marker preparation\n",
+                        static_cast<unsigned long long>(generation));
+                return false;
+            }
+            size_t ready = 0;
+            const uint64_t now = monotonicNs();
+            for (size_t i = 0; i < queues.size(); ++i) {
+                const auto &queue = queues[i];
+                if (queue->prepared.buffer && queue->prepared.preparedAtNs <= preparationDeadline) {
+                    ++ready;
+                } else if (!queue->preparing && now < preparationDeadline) {
+                    if (retried[i]) {
+                        fprintf(stderr, "[Vulkan Lifecycle] Scene %llu queue marker preparation failed (%zu/%zu ready)\n",
+                                static_cast<unsigned long long>(generation), ready, queues.size());
+                        return false;
+                    }
+                    retried[i] = true;
+                    prepareMarker(device, queue);
+                }
+            }
+            if (ready == queues.size()) break;
+            if (now >= preparationDeadline) {
+                fprintf(stderr, "[Vulkan Lifecycle] Scene %llu queue marker preparation timed out (%zu/%zu ready)\n",
+                        static_cast<unsigned long long>(generation), ready, queues.size());
+                return false;
+            }
+            markerPrepared.wait_for(lock, std::chrono::nanoseconds(preparationDeadline - now));
+        }
+        markers.reserve(queues.size());
+        for (const auto &queue : queues) {
+            markers.push_back(std::move(queue->prepared));
+            queue->prepared = {};
+        }
+        device->submittedMarkers = markers;
+        device->markerGeneration = generation;
     }
-    if (markers.empty()) {
-        fprintf(stderr, "[Vulkan Lifecycle] Scene %llu has incomplete queue marker coverage\n",
-                static_cast<unsigned long long>(generation));
-        return false;
-    }
-    // UIKit serializes these commits with sceneDidEnterBackground. Allocation
-    // and encoding already ran off the main thread while the scene was active.
+    // UIKit serializes these commits with sceneDidEnterBackground. Workers
+    // never commit so a late preparation cannot submit to a background queue.
     for (const Marker &marker : markers) [marker.buffer commit];
     return true;
 }
 
-bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs) {
+bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs, bool metalOwner) {
     std::shared_ptr<Device> device;
     std::vector<Marker> markers;
     std::array<VkFence, presentFenceCount> pending;
@@ -390,13 +436,16 @@ bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs) {
     }
     const size_t ownPresents = pendingCount;
     bool scheduled = false;
+    bool completed = false;
     bool failed = false;
     // Take one nonblocking status snapshot even if UIKit consumed the waiting
     // budget between callbacks. Only further polling waits on the deadline.
     for (;;) {
         scheduled = !markers.empty();
+        completed = !markers.empty();
         for (const Marker &marker : markers) {
             scheduled &= marker.status->scheduled.load();
+            completed &= marker.status->completed.load();
             failed |= marker.status->failed.load();
         }
         for (size_t i = 0; i < pendingCount;) {
@@ -408,16 +457,18 @@ bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs) {
                 ++i;
             }
         }
-        if ((scheduled && !pendingCount) || failed) break;
+        if (((metalOwner ? completed : scheduled) && !pendingCount) || failed) break;
         uint64_t now = monotonicNs();
         if (now >= deadlineNs || (markers.empty() && !pendingCount)) break;
         const uint64_t left = deadlineNs - now;
         std::this_thread::sleep_for(std::chrono::nanoseconds(left < 1000000 ? left : 1000000));
     }
-    const bool drained = covered && scheduled && !pendingCount && !failed;
-    fprintf(stderr, "[Vulkan Lifecycle] Scene %llu markers scheduled=%s (%zu queues), present fences=%zu/%zu, complete=%s\n",
+    const bool drained = covered && (metalOwner ? completed : scheduled) && !pendingCount && !failed;
+    fprintf(stderr, "[Vulkan Lifecycle] Scene %llu markers scheduled=%s (%zu queues), present fences=%zu/%zu, "
+            "complete=%s, owner=%s markers completed=%s\n",
             static_cast<unsigned long long>(generation), scheduled && !failed ? "yes" : "no", markers.size(),
-            ownPresents - pendingCount, ownPresents, drained ? "yes" : "no");
+            ownPresents - pendingCount, ownPresents, drained ? "yes" : "no", metalOwner ? "metal" : "vulkan",
+            completed && !failed ? "yes" : "no");
     if (!drained) disableCapture(device, "background marker or present fence coverage incomplete");
     return drained;
 }
@@ -425,6 +476,13 @@ bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs) {
 bool RAYM0bLifecycleCaptureAllowed(void) {
     std::lock_guard lock(lifecycleMutex);
     return currentDevice && !currentDevice->queues.empty() && currentDevice->captureAllowed.load();
+}
+
+bool RAYM0bLifecycleMetalOwnerReady(void) {
+    std::lock_guard lock(lifecycleMutex);
+    return foreground && currentDevice && currentDevice->exportMetal && !currentDevice->queues.empty() &&
+        !currentDevice->queueGap && currentDevice->presentFences && !currentDevice->presentGap &&
+        currentDevice->captureAllowed.load();
 }
 
 void RAYM0bLifecycleDisableCapture(const char *reason) {

@@ -127,6 +127,7 @@ void CallbackBridge_pauseGameIfNeed();
 BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error);
 BOOL RAYMinecraft26SetSceneActive(BOOL active);
 void RAYMinecraft26ConfigureM0b(NSString *mode, BOOL verifyReuse);
+NSString *RAYMinecraft26ConfigureM1(NSString *mode);
 void RAYMinecraft26EnterBackground(void);
 BOOL RAYSDLSubmitText(NSString *text);
 NSURL *RAYLauncherLogURL(void);

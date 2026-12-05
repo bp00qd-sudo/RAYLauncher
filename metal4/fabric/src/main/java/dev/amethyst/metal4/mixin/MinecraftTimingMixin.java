@@ -1,7 +1,10 @@
 package dev.amethyst.metal4.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import dev.amethyst.metal4.M0bTiming;
+import dev.amethyst.metal4.M1Surface;
 import net.minecraft.client.Minecraft;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -25,5 +28,11 @@ public class MinecraftTimingMixin {
         target = "Lcom/mojang/renderpearl/api/device/GpuSurface;present()V"))
     private void amethyst$recordPresentInterval(boolean tick, CallbackInfo callback) {
         M0bTiming.afterPresent();
+    }
+
+    @ModifyExpressionValue(method = "renderFrame(Z)V", require = 0, at = @At(value = "FIELD",
+        target = "Lnet/minecraft/client/renderer/state/GameRenderState;framerateLimit:I", opcode = Opcodes.GETFIELD))
+    private int amethyst$limitMetalFrameRate(int vanillaLimit) {
+        return M1Surface.frameLimit(vanillaLimit);
     }
 }

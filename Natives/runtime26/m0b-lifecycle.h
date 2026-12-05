@@ -17,10 +17,12 @@ VkResult RAYM0bLifecyclePresent(VkQueue queue, const VkPresentInfoKHR *info, PFN
 void RAYM0bLifecycleSetActive(uint64_t generation);
 // UIKit can commit prepared markers while foreground-inactive. The caller has
 // closed admission and confirmed that previously admitted Vulkan calls returned.
-bool RAYM0bLifecycleCommitMarkers(uint64_t generation);
+// Both deadlines are absolute CLOCK_MONOTONIC times.
+bool RAYM0bLifecycleCommitMarkers(uint64_t generation, uint64_t deadlineNs);
 // Called after CPU admission drains. deadlineNs is an absolute CLOCK_MONOTONIC time.
-bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs);
+bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadlineNs, bool metalOwner);
 bool RAYM0bLifecycleCaptureAllowed(void);
+bool RAYM0bLifecycleMetalOwnerReady(void);
 void RAYM0bLifecycleDisableCapture(const char *reason);
 
 #ifdef __cplusplus

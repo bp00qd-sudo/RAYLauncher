@@ -3,6 +3,7 @@ package dev.amethyst.metal4;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,7 +21,10 @@ public final class M0bWorldScale {
 
     static void initialize() {
         String scale = System.getProperty("ray.m0b.worldScale", "100");
-        if (scale.equals("100")) return;
+        if (scale.equals("100")) {
+            if (M1Surface.scaleRequested()) LOGGER.info("[M1] Full-resolution copy with world scale {}", scale);
+            return;
+        }
         if (!scale.equals("50")) {
             LOGGER.warn("[M0b World Scale] Unsupported scale {}. Expected 50 or 100.", scale);
             return;
@@ -44,6 +48,7 @@ public final class M0bWorldScale {
     public static boolean eligible(RenderTarget main) {
         if (noPackWanted == null || main == null || main.width < 4 || main.height < 4 ||
                 !(main.getColorTexture() instanceof VulkanGpuTexture)) return false;
+        if (M1Surface.isActive() && !M1Surface.worldCanScale(Minecraft.getInstance())) return false;
         try {
             return (boolean) noPackWanted.invoke(null) && !(boolean) drawingPack.invoke(null);
         } catch (ReflectiveOperationException | LinkageError error) {
@@ -61,12 +66,12 @@ public final class M0bWorldScale {
         active = scaled;
     }
 
-    public static void recordBilinear(RenderTarget source, RenderTarget output) {
-        if (output.width != loggedWidth || output.height != loggedHeight) {
+    public static void recordBilinear(int width, int height, int outputWidth, int outputHeight) {
+        if (outputWidth != loggedWidth || outputHeight != loggedHeight) {
             LOGGER.info("[M0b World Scale] Vulkan bilinear source={}x{} output={}x{} GUI={}x{}",
-                source.width, source.height, output.width, output.height, output.width, output.height);
-            loggedWidth = output.width;
-            loggedHeight = output.height;
+                width, height, outputWidth, outputHeight, outputWidth, outputHeight);
+            loggedWidth = outputWidth;
+            loggedHeight = outputHeight;
         }
     }
 }

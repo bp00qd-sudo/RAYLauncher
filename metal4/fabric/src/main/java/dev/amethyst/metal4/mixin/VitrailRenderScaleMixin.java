@@ -4,15 +4,16 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
 import dev.amethyst.metal4.M0bWorldScale;
+import dev.amethyst.metal4.M1Surface;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
@@ -23,7 +24,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Pseudo
 @Mixin(targets = "dev.vitrail.render.RenderScale", remap = false)
 public abstract class VitrailRenderScaleMixin {
-    @Shadow private static TextureTarget scaled;
     @Unique private static boolean amethyst$scaleRequested;
 
     @Inject(method = "beginWorld", at = @At("HEAD"), require = 0)
@@ -64,11 +64,20 @@ public abstract class VitrailRenderScaleMixin {
         return M0bWorldScale.isActive() ? null : original.call(pass, device);
     }
 
-    @Inject(method = "endWorld", at = @At(value = "INVOKE", ordinal = 2, shift = At.Shift.AFTER,
+    @WrapOperation(method = "endWorld", at = @At(value = "INVOKE", ordinal = 2,
         target = "Ldev/vitrail/render/RenderScale;draw(Lcom/mojang/renderpearl/api/commands/CommandEncoder;Lcom/mojang/renderpearl/api/device/GpuDevice;Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Lcom/mojang/renderpearl/api/textures/GpuTextureView;Lcom/mojang/renderpearl/api/textures/FilterMode;Ljava/lang/String;)V"),
         require = 0)
-    private static void amethyst$recordBilinear(RenderTarget main, CommandEncoder encoder, CallbackInfo callback) {
-        if (M0bWorldScale.isActive()) M0bWorldScale.recordBilinear(scaled, main);
+    private static void amethyst$drawOrDeferBilinear(CommandEncoder encoder, GpuDevice device, RenderPipeline pipeline,
+            GpuTextureView source, GpuTextureView output, FilterMode filter, String label, Operation<Void> original) {
+        if (!M0bWorldScale.isActive()) {
+            original.call(encoder, device, pipeline, source, output, filter, label);
+            return;
+        }
+        Runnable draw = () -> {
+            original.call(encoder, device, pipeline, source, output, filter, label);
+            M0bWorldScale.recordBilinear(source.getWidth(0), source.getHeight(0), output.getWidth(0), output.getHeight(0));
+        };
+        if (!M1Surface.deferBilinear(source, output, draw)) draw.run();
     }
 
     @Inject(method = "endWorld", at = @At("RETURN"), require = 0)

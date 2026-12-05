@@ -1,0 +1,624 @@
+#import "m1-present.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <MetalFX/MetalFX.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
+#include "m0b-enhancement-library.inc"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+
+@interface RAYM1DisplayDelegate : NSObject <CAMetalDisplayLinkDelegate>
+@end
+
+namespace {
+
+constexpr size_t sampleCount = 120;
+constexpr size_t maxPendingFrames = 2;
+constexpr auto acquireBudget = std::chrono::milliseconds(17);
+constexpr MTLPixelFormat drawableFormat = MTLPixelFormatBGRA8Unorm;
+constexpr MTLPixelFormat spatialFormat = MTLPixelFormatRGBA8Unorm;
+
+struct Extent {
+    uint32_t inputWidth = 0;
+    uint32_t inputHeight = 0;
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
+
+    bool operator==(const Extent &other) const {
+        return inputWidth == other.inputWidth && inputHeight == other.inputHeight &&
+            outputWidth == other.outputWidth && outputHeight == other.outputHeight;
+    }
+};
+
+struct Frame {
+    id<MTLTexture> color;
+    id<MTLSharedEvent> ready;
+    id<MTLSharedEvent> release;
+    uint64_t readyValue;
+    uint64_t releaseValue;
+    uint64_t id;
+    uint64_t generation;
+    Extent extent;
+    uint32_t mode;
+};
+
+struct Statistics {
+    uint64_t submitted = 0;
+    uint64_t presented = 0;
+    uint64_t repeated = 0;
+    uint64_t deadlineMisses = 0;
+    uint64_t dropped = 0;
+    uint64_t acquireTimeouts = 0;
+    double lastPresented = 0;
+    std::array<double, sampleCount> displayMs{};
+    std::array<double, sampleCount> gpuMs{};
+    size_t displayCount = 0;
+    size_t gpuCount = 0;
+    uint32_t gpuMode = 0;
+    uint32_t lastDrawMode = 0;
+    bool loggedSpatialFallback = false;
+};
+
+struct Presenter {
+    std::mutex mutex;
+    std::condition_variable displayTick;
+    CAMetalLayer *hostLayer = nil;
+    CAMetalDisplayLink *link = nil;
+    RAYM1DisplayDelegate *delegate = nil;
+    id<MTLDevice> device = nil;
+    id<MTL4CommandQueue> queue = nil;
+    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLSharedEvent> workDone = nil;
+    uint64_t workSubmitted = 0;
+    id<MTLSharedEvent> lastRelease = nil;
+    uint64_t lastReleaseValue = 0;
+    id<MTL4FXSpatialScaler> scaler = nil;
+    id<MTLTexture> scaledColor = nil;
+    Extent spatialExtent;
+    uint64_t preparation = 0;
+    std::deque<Frame> pending;
+    Statistics stats;
+    uint64_t generation = 0;
+    uint64_t lastSelected = 0;
+    bool active = false;
+    bool claimed = false;
+    bool failed = false;
+    bool token = false;
+    bool benchmark = false;
+};
+
+Presenter &presenter() {
+    // The process owns Metal completion callbacks even if the scene closes with work in flight.
+    static Presenter *state = new Presenter;
+    return *state;
+}
+
+const char *modeName(uint32_t mode) {
+    switch (mode) {
+        case RAYM1PresentCopy: return "copy";
+        case RAYM1PresentBilinear: return "bilinear";
+        case RAYM1PresentSpatial: return "spatial";
+        default: return "unknown";
+    }
+}
+
+bool idle(const Presenter &state) {
+    return (!state.workDone || state.workDone.signaledValue >= state.workSubmitted) &&
+        (!state.lastRelease || state.lastRelease.signaledValue >= state.lastReleaseValue);
+}
+
+void updatePausedOnMain() {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    state.link.paused = !state.active || state.failed || !state.claimed;
+}
+
+void updatePaused() {
+    if (NSThread.isMainThread) updatePausedOnMain();
+    else dispatch_async(dispatch_get_main_queue(), ^{ updatePausedOnMain(); });
+}
+
+void reportFailure(const char *reason) {
+    Presenter &state = presenter();
+    std::deque<Frame> dropped;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.failed) return;
+        state.failed = true;
+        state.token = false;
+        state.pending.swap(dropped);
+        state.displayTick.notify_all();
+    }
+    fprintf(stderr, "[M1 Present] %s\n", reason);
+    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    updatePaused();
+    RAYM1PresentFailed();
+}
+
+id<MTLRenderPipelineState> makePresentationPipeline(id<MTLDevice> device, NSError **error) {
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:error];
+    if (!compiler) return nil;
+    dispatch_data_t binary = dispatch_data_create(m0b_enhancement_metallib, m0b_enhancement_metallib_len,
+        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> library = [device newLibraryWithData:binary error:error];
+    if (!library) return nil;
+
+    MTL4LibraryFunctionDescriptor *vertex = [MTL4LibraryFunctionDescriptor new];
+    vertex.library = library;
+    vertex.name = @"rayM1PresentVertex";
+    MTL4LibraryFunctionDescriptor *fragment = [MTL4LibraryFunctionDescriptor new];
+    fragment.library = library;
+    fragment.name = @"rayM1PresentFragment";
+
+    MTL4RenderPipelineDescriptor *descriptor = [MTL4RenderPipelineDescriptor new];
+    descriptor.label = @"RAYLauncher Metal presenter";
+    descriptor.vertexFunctionDescriptor = vertex;
+    descriptor.fragmentFunctionDescriptor = fragment;
+    descriptor.colorAttachments[0].pixelFormat = drawableFormat;
+    descriptor.rasterizationEnabled = YES;
+    return [compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:error];
+}
+
+void installDisplayLink(CAMetalLayer *layer, id<MTLDevice> device) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    if (state.hostLayer != layer || state.device != device || state.failed || !state.claimed) return;
+
+    layer.device = device;
+    layer.pixelFormat = drawableFormat;
+    layer.framebufferOnly = YES;
+    layer.presentsWithTransaction = NO;
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (colorSpace) {
+        layer.colorspace = colorSpace;
+        CGColorSpaceRelease(colorSpace);
+    }
+    state.delegate = [RAYM1DisplayDelegate new];
+    state.link = [[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
+    state.link.delegate = state.delegate;
+    state.link.preferredFrameLatency = 1.0f;
+    state.link.preferredFrameRateRange = CAFrameRateRangeMake(60, 60, 60);
+    state.link.paused = !state.active;
+    [state.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
+    NSError *error = nil;
+    id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+    MTLFXSpatialScalerDescriptor *descriptor = [MTLFXSpatialScalerDescriptor new];
+    descriptor.inputWidth = extent.inputWidth;
+    descriptor.inputHeight = extent.inputHeight;
+    descriptor.outputWidth = extent.outputWidth;
+    descriptor.outputHeight = extent.outputHeight;
+    descriptor.colorTextureFormat = spatialFormat;
+    descriptor.outputTextureFormat = spatialFormat;
+    descriptor.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    id<MTL4FXSpatialScaler> scaler = compiler ? [descriptor newSpatialScalerWithDevice:device compiler:compiler] : nil;
+    id<MTLTexture> texture = nil;
+    if (scaler) {
+        MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:spatialFormat
+            width:extent.outputWidth height:extent.outputHeight mipmapped:NO];
+        textureDescriptor.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+        textureDescriptor.storageMode = MTLStorageModePrivate;
+        texture = [device newTextureWithDescriptor:textureDescriptor];
+        texture.label = @"RAYLauncher MetalFX spatial output";
+        scaler.inputContentWidth = extent.inputWidth;
+        scaler.inputContentHeight = extent.inputHeight;
+        scaler.outputTexture = texture;
+    }
+
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    if (state.device != device || state.preparation != preparation) return;
+    state.scaler = texture ? scaler : nil;
+    state.scaledColor = texture;
+    fprintf(stderr, "[M1 Present] MetalFX spatial %s input=%ux%u output=%ux%u\n",
+        texture ? "ready" : "unavailable", extent.inputWidth, extent.inputHeight,
+        extent.outputWidth, extent.outputHeight);
+}
+
+double p95(std::array<double, sampleCount> &samples) {
+    constexpr size_t index = (sampleCount * 95 + 99) / 100 - 1;
+    std::nth_element(samples.begin(), samples.begin() + index, samples.end());
+    return samples[index];
+}
+
+void recordPresented(uint64_t frameID, uint64_t generation, double timestamp, double expected) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    if (generation != state.generation || !state.active) return;
+
+    Statistics &stats = state.stats;
+    if (!std::isfinite(timestamp) || timestamp <= 0.0) {
+        ++stats.deadlineMisses;
+        return;
+    }
+    ++stats.presented;
+    if (stats.presented == 1) {
+        fprintf(stderr, "[M1 Present] Drawable presented frame=%llu time=%.6f target=%.6f\n",
+            (unsigned long long)frameID, timestamp, expected);
+    }
+    if (expected > 0.0 && timestamp - expected > 0.008) ++stats.deadlineMisses;
+    if (state.benchmark && stats.lastPresented > 0.0 && timestamp > stats.lastPresented) {
+        stats.displayMs[stats.displayCount++] = (timestamp - stats.lastPresented) * 1000.0;
+        if (stats.displayCount == sampleCount) {
+            fprintf(stderr, "[M1 Present] Display interval P95=%.3f ms n=%zu submitted=%llu presented=%llu "
+                "repeated=%llu deadline-miss=%llu dropped=%llu acquire-timeout=%llu\n",
+                p95(stats.displayMs), sampleCount, (unsigned long long)stats.submitted,
+                (unsigned long long)stats.presented, (unsigned long long)stats.repeated,
+                (unsigned long long)stats.deadlineMisses, (unsigned long long)stats.dropped,
+                (unsigned long long)stats.acquireTimeouts);
+            stats.displayCount = 0;
+        }
+    }
+    stats.lastPresented = std::max(stats.lastPresented, timestamp);
+}
+
+void recordGPU(uint64_t generation, uint32_t mode, double gpuMs, NSError *error) {
+    if (error) {
+        reportFailure(error.localizedDescription.UTF8String ?: "Metal presentation failed");
+        return;
+    }
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    if (generation != state.generation || !state.benchmark || !std::isfinite(gpuMs) || gpuMs <= 0.0) return;
+
+    Statistics &stats = state.stats;
+    if (stats.gpuMode != mode) {
+        stats.gpuMode = mode;
+        stats.gpuCount = 0;
+    }
+    stats.gpuMs[stats.gpuCount++] = gpuMs;
+    if (stats.gpuCount == sampleCount) {
+        fprintf(stderr, "[M1 Present] Metal GPU P95=%.3f ms n=%zu mode=%s\n",
+            p95(stats.gpuMs), sampleCount, modeName(mode));
+        stats.gpuCount = 0;
+    }
+}
+
+bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update) {
+    id<CAMetalDrawable> drawable = update.drawable;
+    id<MTLTexture> destination = drawable.texture;
+    if (!destination || destination.pixelFormat != drawableFormat) return false;
+    id<MTLResidencySet> drawableResidency = state.hostLayer.residencySet;
+    if (!drawableResidency) return false;
+
+    id<MTL4FXSpatialScaler> scaler = nil;
+    id<MTLTexture> source = frame.color;
+    uint32_t mode = frame.mode;
+    if (mode == RAYM1PresentSpatial) {
+        bool usable = state.scaler && state.spatialExtent == frame.extent &&
+            frame.color.pixelFormat == spatialFormat &&
+            (frame.color.usage & state.scaler.colorTextureUsage) == state.scaler.colorTextureUsage;
+        if (usable) {
+            scaler = state.scaler;
+            source = state.scaledColor;
+        } else {
+            mode = RAYM1PresentBilinear;
+            if (!state.stats.loggedSpatialFallback) {
+                state.stats.loggedSpatialFallback = true;
+                fprintf(stderr, "[M1 Present] Spatial input unavailable, drawing bilinear (format=%lu usage=%lu)\n",
+                    (unsigned long)frame.color.pixelFormat, (unsigned long)frame.color.usage);
+            }
+        }
+    }
+
+    id<MTL4CommandBuffer> commands = [state.device newCommandBuffer];
+    id<MTL4CommandAllocator> allocator = [state.device newCommandAllocator];
+    MTL4ArgumentTableDescriptor *argumentDescriptor = [MTL4ArgumentTableDescriptor new];
+    argumentDescriptor.maxTextureBindCount = 1;
+    NSError *error = nil;
+    id<MTL4ArgumentTable> arguments = [state.device newArgumentTableWithDescriptor:argumentDescriptor error:&error];
+    MTLResidencySetDescriptor *residencyDescriptor = [MTLResidencySetDescriptor new];
+    residencyDescriptor.initialCapacity = scaler ? 2 : 1;
+    id<MTLResidencySet> residency = [state.device newResidencySetWithDescriptor:residencyDescriptor error:&error];
+    if (!commands || !allocator || !arguments || !residency) return false;
+
+    [residency addAllocation:frame.color];
+    if (scaler) [residency addAllocation:source];
+    [residency commit];
+    [arguments setTexture:source.gpuResourceID atIndex:0];
+    [commands beginCommandBufferWithAllocator:allocator];
+    [commands useResidencySet:residency];
+    [commands useResidencySet:drawableResidency];
+    if (scaler) {
+        scaler.colorTexture = frame.color;
+        [scaler encodeToCommandBuffer:commands];
+        // Each encoded scaler pass has captured its resources. The callback retains the source.
+        scaler.colorTexture = nil;
+    }
+
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    pass.colorAttachments[0].texture = destination;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) {
+        [commands endCommandBuffer];
+        return false;
+    }
+    if (scaler) {
+        [encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment
+            visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    const MTLViewport viewport = {0.0, 0.0, (double)destination.width, (double)destination.height, 0.0, 1.0};
+    [encoder setViewport:viewport];
+    [encoder setRenderPipelineState:state.pipeline];
+    [encoder setArgumentTable:arguments atStages:MTLRenderStageFragment];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    [commands endCommandBuffer];
+
+    // The display callback can miss its submission window while encoding.
+    if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
+        ++state.stats.deadlineMisses;
+        return false;
+    }
+
+    NSMutableArray *retained = [NSMutableArray arrayWithArray:@[state.queue, state.pipeline, commands, allocator,
+        arguments, residency, drawableResidency, drawable, frame.color, frame.ready, frame.release, state.workDone]];
+    if (scaler) [retained addObjectsFromArray:@[scaler, source]];
+    const uint64_t frameID = frame.id;
+    const uint64_t generation = frame.generation;
+    const double targetPresentation = update.targetPresentationTimestamp;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        NSError *completionError = feedback.error;
+        const double elapsed = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            (void)retained.count;
+            recordGPU(generation, mode, elapsed, completionError);
+        });
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        const double time = presented.presentedTime;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            recordPresented(frameID, generation, time, targetPresentation);
+        });
+    }];
+
+    const id<MTL4CommandBuffer> batch[] = {commands};
+    [state.queue waitForEvent:frame.ready value:frame.readyValue];
+    [state.queue waitForDrawable:drawable];
+    [state.queue commit:batch count:1 options:options];
+    [state.queue signalDrawable:drawable];
+    [state.queue signalEvent:frame.release value:frame.releaseValue];
+    [state.queue signalEvent:state.workDone value:++state.workSubmitted];
+    [drawable present];
+    state.lastRelease = frame.release;
+    state.lastReleaseValue = frame.releaseValue;
+    ++state.stats.submitted;
+    if (state.stats.lastDrawMode != mode) {
+        state.stats.lastDrawMode = mode;
+        fprintf(stderr, "[M1 Present] Drawable submitted mode=%s input=%ux%u output=%ux%u drawable=%lux%lu frame=%llu\n",
+            modeName(mode), frame.extent.inputWidth, frame.extent.inputHeight, frame.extent.outputWidth, frame.extent.outputHeight,
+            (unsigned long)destination.width, (unsigned long)destination.height, (unsigned long long)frame.id);
+    }
+    return true;
+}
+
+void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
+    Presenter &state = presenter();
+    std::deque<Frame> dropped;
+    {
+        std::lock_guard lock(state.mutex);
+        if (link != state.link || !state.active || state.failed) return;
+        state.token = true;
+        state.displayTick.notify_all();
+        if (!idle(state) || !update.drawable) {
+            ++state.stats.repeated;
+            return;
+        }
+
+        // A newer pending frame can still be writing. Choose the newest completed source.
+        auto selected = std::find_if(state.pending.rbegin(), state.pending.rend(), [&](const Frame &frame) {
+            return frame.ready.signaledValue >= frame.readyValue;
+        });
+        if (selected == state.pending.rend()) {
+            ++state.stats.repeated;
+            return;
+        }
+
+        const Frame frame = *selected;
+        while (state.pending.front().id != frame.id) {
+            dropped.push_back(state.pending.front());
+            state.pending.pop_front();
+        }
+        state.pending.pop_front();
+        state.lastSelected = frame.id;
+        if (!draw(state, frame, update)) {
+            ++state.stats.repeated;
+            dropped.push_back(frame);
+        }
+        state.stats.dropped += dropped.size();
+    }
+    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+}
+
+} // namespace
+
+@implementation RAYM1DisplayDelegate
+- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
+    display(link, update);
+}
+@end
+
+void RAYM1PresentSetLayer(CAMetalLayer *layer) {
+    Presenter &state = presenter();
+    std::deque<Frame> dropped;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.hostLayer == layer) return;
+        [state.link invalidate];
+        state.link = nil;
+        state.delegate = nil;
+        state.hostLayer = layer;
+        state.active = false;
+        state.claimed = false;
+        state.pending.swap(dropped);
+        state.token = false;
+        state.displayTick.notify_all();
+    }
+    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+}
+
+bool RAYM1PresentClaim(id<MTLDevice> device) {
+    if (![device supportsFamily:MTLGPUFamilyMetal4]) return false;
+    Presenter &state = presenter();
+    {
+        std::lock_guard lock(state.mutex);
+        if (!state.hostLayer || state.failed) return false;
+        if (state.claimed) return state.device == device;
+        if (!idle(state)) return false;
+    }
+
+    NSError *error = nil;
+    id<MTLRenderPipelineState> pipeline = makePresentationPipeline(device, &error);
+    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    if (!pipeline || !queue || !event) {
+        fprintf(stderr, "[M1 Present] Presenter preparation failed: %s\n",
+            error.localizedDescription.UTF8String ?: "allocation failed");
+        return false;
+    }
+
+    CAMetalLayer *layer = nil;
+    {
+        std::lock_guard lock(state.mutex);
+        if (!state.hostLayer || state.failed || !idle(state)) return false;
+        if (state.claimed) return state.device == device;
+        layer = state.hostLayer;
+        state.device = device;
+        state.queue = queue;
+        state.pipeline = pipeline;
+        state.workDone = event;
+        state.workSubmitted = 0;
+        state.lastRelease = nil;
+        state.lastReleaseValue = 0;
+        state.scaler = nil;
+        state.scaledColor = nil;
+        state.spatialExtent = {};
+        ++state.preparation;
+        state.claimed = true;
+    }
+    if (NSThread.isMainThread) installDisplayLink(layer, device);
+    else dispatch_async(dispatch_get_main_queue(), ^{ installDisplayLink(layer, device); });
+    fprintf(stderr, "[M1 Present] Claimed the game layer for Metal 4\n");
+    return true;
+}
+
+bool RAYM1PresentIsReady(id<MTLDevice> device) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    return state.claimed && device && state.device == device && !state.failed;
+}
+
+bool RAYM1PresentCanScale(uint32_t inputWidth, uint32_t inputHeight,
+    uint32_t outputWidth, uint32_t outputHeight, uint32_t mode) {
+    if (!inputWidth || !inputHeight || inputWidth > outputWidth || inputHeight > outputHeight) return false;
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    if (!state.claimed || !state.active || state.failed) return false;
+    if (mode == RAYM1PresentCopy) return inputWidth == outputWidth && inputHeight == outputHeight;
+    if (mode == RAYM1PresentBilinear) return true;
+    if (mode != RAYM1PresentSpatial || ![MTLFXSpatialScalerDescriptor supportsMetal4FX:state.device]) return false;
+
+    const Extent extent{inputWidth, inputHeight, outputWidth, outputHeight};
+    if (state.spatialExtent == extent) return state.scaler != nil;
+    state.spatialExtent = extent;
+    state.scaler = nil;
+    state.scaledColor = nil;
+    id<MTLDevice> device = state.device;
+    const uint64_t preparation = ++state.preparation;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ prepareSpatial(device, extent, preparation); });
+    return false;
+}
+
+bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_t readyValue,
+    id<MTLSharedEvent> release, uint64_t releaseValue, uint64_t frameID, uint64_t generation,
+    uint32_t outputWidth, uint32_t outputHeight, uint32_t mode) {
+    if (!color || !ready || !readyValue || !release || !releaseValue || !frameID || !outputWidth || !outputHeight ||
+            !(color.usage & MTLTextureUsageShaderRead) || color.sampleCount != 1 || color.storageMode == MTLStorageModeMemoryless ||
+            mode < RAYM1PresentCopy || mode > RAYM1PresentSpatial) {
+        return false;
+    }
+    Presenter &state = presenter();
+    uint64_t dropped = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        if (!state.active || state.failed || !state.claimed || state.device != color.device ||
+                state.generation != generation || frameID <= state.lastSelected ||
+                (!state.pending.empty() && frameID <= state.pending.back().id)) {
+            return false;
+        }
+        if (state.pending.size() == maxPendingFrames) {
+            dropped = state.pending.front().id;
+            state.pending.pop_front();
+            ++state.stats.dropped;
+        }
+        const Extent extent{(uint32_t)color.width, (uint32_t)color.height, outputWidth, outputHeight};
+        state.pending.push_back({color, ready, release, readyValue, releaseValue, frameID, generation, extent, mode});
+    }
+    if (dropped) RAYM1PresentDropFrame(dropped);
+    return true;
+}
+
+bool RAYM1PresentAcquire(bool pace) {
+    if (!pace || NSThread.isMainThread) return false;
+    Presenter &state = presenter();
+    std::unique_lock lock(state.mutex);
+    const uint64_t generation = state.generation;
+    const auto interrupted = [&] {
+        return !state.active || state.failed || !state.claimed || generation != state.generation;
+    };
+    if (interrupted()) return false;
+    if (!state.displayTick.wait_for(lock, acquireBudget, [&] { return state.token || interrupted(); })) {
+        ++state.stats.acquireTimeouts;
+        return false;
+    }
+    if (interrupted()) return false;
+    state.token = false;
+    return true;
+}
+
+void RAYM1PresentSetActive(bool active, uint64_t generation) {
+    Presenter &state = presenter();
+    std::deque<Frame> dropped;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.active == active && state.generation == generation) return;
+        if (active && generation != state.generation) {
+            state.stats = {};
+            state.lastSelected = 0;
+        }
+        state.active = active;
+        state.generation = generation;
+        state.token = false;
+        state.pending.swap(dropped);
+        state.displayTick.notify_all();
+    }
+    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    updatePaused();
+}
+
+void RAYM1PresentSetBenchmark(bool active) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    state.benchmark = active;
+    state.stats.displayCount = 0;
+    state.stats.gpuCount = 0;
+}
+
+bool RAYM1PresentDrainComplete(void) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    return state.pending.empty() && idle(state);
+}

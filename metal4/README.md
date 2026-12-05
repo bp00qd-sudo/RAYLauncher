@@ -92,11 +92,28 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 
 离屏增强最多允许一帧 GPU 工作在途。前一帧仍在执行时跳过增强，两个共享槽不可用时跳过采集。日志用 `Skipped offscreen effect` 和 `Skipped capture` 记录次数，连续性中断会重置历史。后台排空以 GPU 的就绪和释放值为准。复测掉帧和切后台时可优先跑一次 D32S8，发回日志用于检查跳帧与排空结果。
 
+`378e1b5e` 的 D32S8 日志 `122852Z` 和 `123153Z` 各记录两次后台排空，四次均完成 16/16 个 present fence。回到前台后，场景重新创建采集槽，重置时域历史并读回增强帧。两次测试的旋转过程也记录了横屏与竖屏采集尺寸重建。
+
 ### 半分辨率 Vulkan 对照
 
 沿用 `378e1b5e` 或更新的开发 IPA，在 Fabric 实例的 `mods/` 中换用 `amethyst-metal4-fabric-0.2.1-m0b.jar`。使用 Vitrail `0.13.0-beta+mc26.3`，在标题画面禁用光影，开启「改进透明显示」。两轮均使用 `-Dray.m0b=baseline -Dray.m0b.benchmark=true`，移除之前测试离屏增强的 `-Dray.m0b.enhance` 参数。A 轮使用默认分辨率。B 轮加 `-Dray.m0b.worldScale=50`，将世界宽高各缩到 50%，再以 Vulkan 双线性滤波放大。2556×1179 的横屏窗口应在 `[M0b World Scale]` 记录中显示 `source=1278x589 output=2556x1179`，2D GUI 使用完整窗口像素。
 
 每轮从同一热状态开始，使用同一存档、路线、帧率限制和垂直同步设置。进世界后保持横屏和前台，按同一路线移动或转动视角，避免闲置限帧。测量先预热 15 秒，再采集 960 帧。两条 `[M0b Benchmark]` 汇总分别记录呈现调用间隔（`n=960`）和含 GUI、放大及交换链 blit 的 Vulkan GPU 时间（`n=240`）。从「文件 → 我的 iPhone → Amethyst → Logs」导出两份 `.log`，并记录测量期间的热状态。
+
+## M1 Metal 独占呈现
+
+使用同一构建的开发 IPA 与 Fabric 诊断 JAR。每次切换参数后完全退出应用再启动。
+
+| JVM 参数 | 呈现方式 |
+| --- | --- |
+| `-Dray.m1.present=off` | 原 Vulkan 交换链，省略参数时使用此模式 |
+| `-Dray.m1.present=copy` | Vulkan 绘制完整帧，Metal 通过显示回调呈现 |
+| `-Dray.m1.present=bilinear` | 隐藏 HUD 的可用世界帧以半分辨率 Vulkan 渲染，由 Metal 双线性放大 |
+| `-Dray.m1.present=spatial` | 隐藏 HUD 的可用世界帧以半分辨率 Vulkan 渲染，由 MetalFX 空间超分 |
+
+先用 `copy` 核对标题、菜单、手持物、原版 HUD、触控、旋转、存档与前后台。运行 `bilinear` 和 `spatial` 时，两轮都加 `-Dray.m0b.worldScale=50`，使用 Vitrail `0.13.0-beta+mc26.3`，关闭光影并开启改进透明显示。进入同一存档后按 F1 隐藏游戏 HUD。打开游戏 HUD、暂停菜单或出现额外 GUI 绘制时，继续显示完整的 Vulkan 合成帧。VSync 开关影响游戏侧的提交节奏，物理显示始终由 `CAMetalDisplayLink` 驱动。
+
+每轮需保留 `.log`。独占模式的后台记录应出现 `owner=metal markers completed=yes`，并确认 Metal 呈现队列与共享槽排空。场景关闭前，若 Vulkan 队列尾标记尚未准备好，主线程在总排空期限内最多等待 30 ms，由后台 worker 完成缓冲准备。同一场景代际只提交一组标记。Vulkan 回退路径继续用 Vulkan present fence 验证已发出的呈现。真机验收还需比较原 Vulkan 与 Metal 显示的颜色、Y 方向、触控和恢复画面。
 
 ## MSL 4.1 真机对照
 

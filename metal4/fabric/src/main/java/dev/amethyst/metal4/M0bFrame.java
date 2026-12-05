@@ -183,7 +183,7 @@ public final class M0bFrame {
             long[] values = nativeBegin(colorFormat, depthFormat, width, height);
             if (values == null) return;
             ticket = Ticket.from(values);
-            commands = encoder.allocateAndBeginTransientCommandBuffer();
+            commands = VulkanCaptureRecording.allocate(encoder, ticket.id(), false);
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 if (ticket.initialize()) {
                     int depthAspects = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -203,6 +203,7 @@ public final class M0bFrame {
             encoder.waitSemaphore(ticket.release(), ticket.waitReleaseValue(), ALL_COMMANDS);
         }
         // Once attached to the game submission, the copy must have a retirement signal.
+        recordAttached(ticket.id(), commands, false);
         encoder.execute(commands);
         encoder.signalSemaphore(ticket.ready(), ticket.depthDoneValue(), ALL_COMMANDS);
         frame = new Frame(ticket, encoder, color, depth, width, height);
@@ -221,7 +222,7 @@ public final class M0bFrame {
         VulkanCommandEncoder encoder = capture.encoder();
         VkCommandBuffer commands;
         try {
-            commands = encoder.allocateAndBeginTransientCommandBuffer();
+            commands = VulkanCaptureRecording.allocate(encoder, ticket.id(), true);
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 if (measureHandoff) markHandoff(ticket, commands, false);
                 copyImage(commands, stack, capture.color().vkImage(), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT,
@@ -236,6 +237,7 @@ public final class M0bFrame {
         }
 
         if (hasEnhancementCamera) setEnhancement(ticket);
+        recordAttached(ticket.id(), commands, true);
         encoder.execute(commands);
         encoder.signalSemaphore(ticket.ready(), ticket.readyValue(), ALL_COMMANDS);
         logCapture(capture.color(), capture.depth(), capture.width(), capture.height());
@@ -345,6 +347,23 @@ public final class M0bFrame {
 
     private static native boolean nativeOpen(String shimPath);
     private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
+    private static boolean supportsRecordingProof = true;
+
+    private static void recordAttached(long ticket, VkCommandBuffer commands, boolean color) {
+        if (supportsRecordingProof) {
+            try {
+                nativeRecording(ticket, commands.address(), color, false);
+            } catch (UnsatisfiedLinkError olderLauncher) {
+                supportsRecordingProof = false;
+            }
+        }
+    }
+
+    public static void recordingDiscarded(long ticket, long commandBuffer, boolean color) {
+        if (supportsRecordingProof) nativeRecording(ticket, commandBuffer, color, true);
+    }
+
+    private static native void nativeRecording(long ticket, long commandBuffer, boolean color, boolean discarded);
     private static native void nativeAbort(long id, boolean recordingDiscarded);
     private static native boolean nativeMarkHandoff(long id, long commandBuffer, boolean afterCopy);
     private static native boolean nativeSetEnhancement(long id, int mode, long worldFrame,

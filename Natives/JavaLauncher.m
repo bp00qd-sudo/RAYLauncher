@@ -449,16 +449,23 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
     appendCustomJvmFlags(arguments);
     if (minecraft26) {
         NSString *m0bArgument = @"-Dray.m0b=";
+        NSString *m1Argument = @"-Dray.m1.present=";
         NSString *reuseArgument = @"-Dray.m0b.verifyReuse=";
         NSString *m0bMode = @"off";
+        NSString *m1Mode = @"off";
         BOOL verifyReuse = NO;
         for (NSString *argument in arguments) {
             if ([argument hasPrefix:m0bArgument]) m0bMode = [argument substringFromIndex:m0bArgument.length];
+            if ([argument hasPrefix:m1Argument]) m1Mode = [argument substringFromIndex:m1Argument.length];
             if ([argument hasPrefix:reuseArgument]) {
                 verifyReuse = [[argument substringFromIndex:reuseArgument.length] isEqualToString:@"true"];
             }
         }
         RAYMinecraft26ConfigureM0b(m0bMode, verifyReuse);
+        NSString *actualM1Mode = RAYMinecraft26ConfigureM1(m1Mode);
+        if (![actualM1Mode isEqualToString:m1Mode]) {
+            [arguments addObject:[m1Argument stringByAppendingString:actualM1Mode]];
+        }
         [arguments addObject:@"--enable-native-access=ALL-UNNAMED"];
         [arguments addObject:@"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"];
         [arguments addObject:@"-XX:StackShadowPages=32"];

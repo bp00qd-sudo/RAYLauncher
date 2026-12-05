@@ -13,11 +13,14 @@ VkResult RAYM0bLifecyclePresent(VkQueue queue, const VkPresentInfoKHR *info, PFN
     return present(queue, info);
 }
 void RAYM0bLifecycleSetActive(uint64_t generation) { (void)generation; }
-bool RAYM0bLifecycleCommitMarkers(uint64_t generation) { (void)generation; return true; }
-bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadline) {
+bool RAYM0bLifecycleCommitMarkers(uint64_t generation, uint64_t deadline) {
     (void)generation; (void)deadline; return true;
 }
+bool RAYM0bLifecycleWaitForMarkers(uint64_t generation, uint64_t deadline, bool metalOwner) {
+    (void)generation; (void)deadline; (void)metalOwner; return true;
+}
 bool RAYM0bLifecycleCaptureAllowed(void) { return false; }
+bool RAYM0bLifecycleMetalOwnerReady(void) { return false; }
 void RAYM0bLifecycleDisableCapture(const char *reason) { (void)reason; }
 bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDeviceProcAddr lookup,
         PFN_vkGetPhysicalDeviceMemoryProperties memory, bool verifyReuse, uint32_t mode, uint64_t generation, VkFormat color,
@@ -27,6 +30,9 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physical, VkDevice device, PFN_vkGetDevic
     return false;
 }
 void RAYM0bFrameAbort(uint64_t id, bool discarded) { (void)id; (void)discarded; }
+void RAYM0bFrameRecording(uint64_t id, uintptr_t commands, bool color, bool discarded) {
+    (void)id; (void)commands; (void)color; (void)discarded;
+}
 void RAYM0bFrameSetEnhancement(uint64_t id, uint32_t mode, uint64_t worldFrame, const float *worldToClip,
                                const double *cameraPosition, const float *lightDirection) {
     (void)id; (void)mode; (void)worldFrame; (void)worldToClip; (void)cameraPosition; (void)lightDirection;
@@ -41,6 +47,31 @@ void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkRe
 bool RAYM0bFrameDrainComplete(bool logPending) { (void)logPending; return true; }
 void RAYM0bFrameCancelReuse(uint64_t generation) { (void)generation; }
 bool RAYM0bFrameRetireDevice(VkDevice device) { (void)device; return true; }
+bool RAYM1FrameClaim(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcAddr lookup,
+        PFN_vkGetPhysicalDeviceMemoryProperties memory, uint32_t mode, uint64_t generation) {
+    (void)device; (void)physical; (void)lookup; (void)memory; (void)mode; (void)generation;
+    return false;
+}
+void RAYM1FrameSetLayer(void *layer) { (void)layer; }
+void RAYM1FrameSetActive(bool active, uint64_t generation) { (void)active; (void)generation; }
+bool RAYM1FrameConfigure(uint32_t width, uint32_t height, uint32_t mode) {
+    (void)width; (void)height; (void)mode; return false;
+}
+bool RAYM1FrameCanScale(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight) {
+    (void)width; (void)height; (void)outputWidth; (void)outputHeight; return false;
+}
+bool RAYM1FrameAcquire(bool pace) { (void)pace; return false; }
+void RAYM1FrameSetBenchmark(bool active) { (void)active; }
+bool RAYM1FrameBegin(uint32_t width, uint32_t height, uint32_t mode, uint64_t generation, uint64_t values[5]) {
+    (void)width; (void)height; (void)mode; (void)generation; (void)values; return false;
+}
+void RAYM1FrameAbort(uint64_t ticket, bool discarded) { (void)ticket; (void)discarded; }
+void RAYM1FrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result, uint64_t generation) {
+    (void)count; (void)submits; (void)result; (void)generation;
+}
+bool RAYM1FrameDrainComplete(void) { return true; }
+bool RAYM1FrameRetireDevice(VkDevice device) { (void)device; return true; }
+void RAYM1FrameClose(void) {}
 
 static const VkPhysicalDevice fakePhysical = (VkPhysicalDevice)(uintptr_t)1;
 static const VkInstance fakeInstance = (VkInstance)(uintptr_t)2;

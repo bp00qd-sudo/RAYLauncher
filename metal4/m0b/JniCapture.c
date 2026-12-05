@@ -7,6 +7,7 @@
 
 static bool (*beginCapture)(int, int, int, int, uint64_t[9]);
 static void (*abortCapture)(uint64_t, bool);
+static void (*recording)(uint64_t, uintptr_t, bool, bool);
 static void (*markHandoff)(uint64_t, uintptr_t, bool);
 static void (*setEnhancement)(uint64_t, uint32_t, uint64_t, const float *, const double *, const float *);
 
@@ -29,7 +30,15 @@ JNIEXPORT jboolean JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeOpen(JNIEnv *
     }
     markHandoff = dlsym(shim, "RAYVulkanM0bMarkHandoff");
     setEnhancement = dlsym(shim, "RAYVulkanM0bSetEnhancement");
+    recording = dlsym(shim, "RAYVulkanM0bRecording");
     return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeRecording(JNIEnv *env, jclass cls,
+        jlong ticket, jlong commands, jboolean color, jboolean discarded) {
+    (void)env;
+    (void)cls;
+    if (recording) recording((uint64_t)ticket, (uintptr_t)commands, color == JNI_TRUE, discarded == JNI_TRUE);
 }
 
 JNIEXPORT jlongArray JNICALL Java_dev_amethyst_metal4_M0bFrame_nativeBegin(JNIEnv *env, jclass cls,
