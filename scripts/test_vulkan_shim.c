@@ -38,7 +38,7 @@ void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkRe
                               uint64_t generation) {
     (void)count; (void)submits; (void)result; (void)metal; (void)generation;
 }
-bool RAYM0bFrameDrainComplete(void) { return true; }
+bool RAYM0bFrameDrainComplete(bool logPending) { (void)logPending; return true; }
 void RAYM0bFrameCancelReuse(uint64_t generation) { (void)generation; }
 bool RAYM0bFrameRetireDevice(VkDevice device) { (void)device; return true; }
 

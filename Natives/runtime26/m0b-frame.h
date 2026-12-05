@@ -32,7 +32,7 @@ void RAYM0bFrameMarkHandoff(uint64_t id, VkCommandBuffer commands, bool afterCop
 void RAYM0bFrameObserveSubmit(uint32_t count, const VkSubmitInfo2 *submits, VkResult result,
                               bool allowMetal, uint64_t activeGeneration);
 void RAYM0bFrameCancelReuse(uint64_t inactiveGeneration);
-bool RAYM0bFrameDrainComplete(void);
+bool RAYM0bFrameDrainComplete(bool logPending);
 bool RAYM0bFrameRetireDevice(VkDevice device);
 
 #ifdef __cplusplus

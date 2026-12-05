@@ -88,6 +88,10 @@ gradle -p metal4/fabric check build
 
 在同一存档和白天的视角路线开启 OIT，关闭 Vitrail 光影。分别跑两个时域档，每档保持前台约 30 秒并缓慢转动视角。日志里查看 `[M0b Enhance]` 的模式、分辨率、history reset、输出哈希和运动样本。Metal 消费端 GPU P95 在预热 240 帧后每 120 个有效帧报告，包含深度准备、阴影、MetalFX 和采样。完成后导出两份 `.log`。
 
+iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全程 Fair 的两轮中，D32（`115819Z`）和 D32S8（`115704Z`）按 Metal HUD 的呈现间隔分别约为 39.7 和 38.7 FPS，两轮消费端 GPU P95 的范围分别为 23.082–28.995 ms 和 24.550–42.257 ms。另两轮从 Normal 开始，进入 Fair 后也出现掉帧。D32S8 的 `120100Z` 切后台时 Vulkan present fence 全部完成，采集排空超时。当前全分辨率 Vulkan 世界与离屏增强共享 GPU，输出性能取决于后续把世界渲染源真正降到输入分辨率，并将超分结果用于最终呈现。
+
+离屏增强最多允许一帧 GPU 工作在途。前一帧仍在执行时跳过增强，两个共享槽不可用时跳过采集。日志用 `Skipped offscreen effect` 和 `Skipped capture` 记录次数，连续性中断会重置历史。后台排空以 GPU 的就绪和释放值为准。复测掉帧和切后台时可优先跑一次 D32S8，发回日志用于检查跳帧与排空结果。
+
 ## MSL 4.1 真机对照
 
 用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)

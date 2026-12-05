@@ -322,9 +322,9 @@ EXPORT void RAYVulkanEnterBackground(void) {
         const uint64_t generation = current >> 32;
         bool drained = m0bMarkerGeneration == generation && m0bMarkersCommitted &&
             RAYM0bLifecycleWaitForMarkers(generation, (uint64_t)m0bDrainDeadline);
-        while (drained && !RAYM0bFrameDrainComplete()) {
+        while (drained && !RAYM0bFrameDrainComplete(false)) {
             if (monotonicNanoseconds() >= m0bDrainDeadline) {
-                drained = false;
+                drained = RAYM0bFrameDrainComplete(true);
                 break;
             }
             nanosleep(&(const struct timespec){ .tv_nsec = 1000000 }, NULL);

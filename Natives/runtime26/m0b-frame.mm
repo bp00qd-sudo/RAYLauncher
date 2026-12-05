@@ -154,6 +154,9 @@ struct Pool {
     RAYM0bEnhancement *enhancement;
     id<MTLSharedEvent> lastEnhancementRelease;
     uint64_t lastEnhancementReleaseValue = 0;
+    uint64_t enhancementSkippedBusy = 0;
+    uint64_t captureSkippedBusy = 0;
+    bool enhancementRequested = false;
     bool enhancementAttempted = false;
 
     ~Pool() {
@@ -494,14 +497,15 @@ bool hasProducerCompleted(const Slot &slot, const Frame &frame) {
     return frame.producerValue == 0 || slot.readyEvent.signaledValue >= frame.producerValue;
 }
 
-bool hasConsumerCompleted(const Slot &slot, const Frame &frame) {
-    return !frame.consumerQueued || (frame.consumerComplete && slot.releaseEvent.signaledValue >= frame.readyValue);
+bool hasConsumerCompleted(const Slot &slot, const Frame &frame, bool waitForFeedback) {
+    return !frame.consumerQueued ||
+        ((!waitForFeedback || frame.consumerComplete) && slot.releaseEvent.signaledValue >= frame.readyValue);
 }
 
-void reap(Pool &target) {
+void reap(Pool &target, bool waitForFeedback = true) {
     for (Slot &slot : target.slots) {
         for (Frame *frame : {&slot.previous, &slot.current}) {
-            if (!frame->id || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame)) continue;
+            if (!frame->id || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame, waitForFeedback)) continue;
             if (frame->consumerQueued || (frame->aborted && (frame->producerValue || frame->recordingDiscarded))) {
                 *frame = {};
             }
@@ -509,14 +513,11 @@ void reap(Pool &target) {
     }
 }
 
-bool hasTrackedWork(Pool &target, bool includeUnsubmitted) {
+bool hasTrackedWork(Pool &target) {
     if (target.uncertain) return true;
     for (const Slot &slot : target.slots) {
         for (const Frame *frame : {&slot.current, &slot.previous}) {
-            if (!frame->id) continue;
-            if (includeUnsubmitted || !hasProducerCompleted(slot, *frame) || !hasConsumerCompleted(slot, *frame)) {
-                return true;
-            }
+            if (frame->id) return true;
         }
     }
     return false;
@@ -736,7 +737,15 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     id<MTL4CommandBuffer> enhancedCommands = nil;
     id<MTLBuffer> enhancedReadback = nil;
     NSMutableArray *enhancedResources = nil;
-    if (frame.enhancementMode) {
+    const bool enhancementBusy = target.lastEnhancementRelease &&
+        target.lastEnhancementRelease.signaledValue < target.lastEnhancementReleaseValue;
+    if (frame.enhancementMode && enhancementBusy) {
+        const uint64_t skipped = ++target.enhancementSkippedBusy;
+        if (skipped == 1 || skipped % 120 == 0) {
+            fprintf(stderr, "[M0b Enhance] Skipped offscreen effect, previous effect in flight (total=%llu)\n",
+                    (unsigned long long)skipped);
+        }
+    } else if (frame.enhancementMode) {
         if (!target.enhancementAttempted) {
             target.enhancementAttempted = true;
             target.enhancement = [[RAYM0bEnhancement alloc] initWithDevice:target.metal width:target.width
@@ -782,9 +791,6 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     [target.queue waitForEvent:slot.readyEvent value:frame.readyValue];
     if (id<MTLSharedEvent> testGate = startReuseTest(target, slot, frame)) {
         [target.queue waitForEvent:testGate value:1];
-    }
-    if (enhancedCommands && target.lastEnhancementRelease) {
-        [target.queue waitForEvent:target.lastEnhancementRelease value:target.lastEnhancementReleaseValue];
     }
     [target.queue commit:batch count:enhancedCommands ? 2 : 1 options:options];
     [target.queue signalEvent:slot.releaseEvent value:frame.readyValue];
@@ -844,10 +850,11 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
     @autoreleasepool {
         std::lock_guard lock(poolMutex);
         if (pool) {
-            reap(*pool);
-            if (pool->device != device || pool->generation != generation || pool->mode != mode ||
+            const bool newGeneration = pool->generation != generation;
+            reap(*pool, !newGeneration);
+            if (pool->device != device || newGeneration || pool->mode != mode ||
                 pool->width != width || pool->height != height || pool->depthFormat != depthFormat) {
-                if (hasTrackedWork(*pool, true)) return false;
+                if (hasTrackedWork(*pool)) return false;
                 delete pool;
                 pool = nullptr;
             }
@@ -876,6 +883,9 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
             const size_t index = (pool->nextSlot + i) % pool->slots.size();
             Slot &slot = pool->slots[index];
             if (slot.previous.id || (slot.current.id && !slot.current.consumerQueued)) continue;
+            const bool releasePending = slot.releaseValue && slot.releaseEvent.signaledValue < slot.releaseValue;
+            // Skip optional capture instead of delaying the producer on an enhanced frame.
+            if (pool->enhancementRequested && releasePending) continue;
             if (slot.current.id) {
                 // The previous producer was accepted, and the independent Metal queue owns the release.
                 // A single successor can wait for that release without holding a CPU thread.
@@ -883,7 +893,7 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
             }
             if (slot.releaseValue) {
                 ++pool->reused;
-                if (slot.releaseEvent.signaledValue < slot.releaseValue) {
+                if (releasePending) {
                     ++pool->pendingReuse;
                     if (pool->pendingReuse <= 6) {
                         fprintf(stderr, "[M0b] Slot %zu reuse waits for pending Metal release %llu\n", index,
@@ -904,6 +914,13 @@ bool RAYM0bFrameBegin(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGe
             return true;
         }
         ++pool->saturated;
+        if (pool->enhancementRequested) {
+            const uint64_t skipped = ++pool->captureSkippedBusy;
+            if (skipped == 1 || skipped % 120 == 0) {
+                fprintf(stderr, "[M0b Enhance] Skipped capture, shared slots busy (total=%llu)\n",
+                        (unsigned long long)skipped);
+            }
+        }
         return false;
     }
 }
@@ -944,6 +961,7 @@ void RAYM0bFrameSetEnhancement(uint64_t ticket, uint32_t mode, uint64_t worldFra
     for (Slot &slot : pool->slots) {
         Frame &frame = slot.current;
         if (frame.id == ticket && !frame.aborted && !frame.consumerQueued) {
+            pool->enhancementRequested = true;
             frame.camera = camera;
             frame.enhancementMode = mode;
             return;
@@ -1009,17 +1027,36 @@ void RAYM0bFrameCancelReuse(uint64_t inactiveGeneration) {
     }
 }
 
-bool RAYM0bFrameDrainComplete(void) {
+bool RAYM0bFrameDrainComplete(bool logPending) {
     std::unique_lock lock(poolMutex, std::try_to_lock);
-    if (!lock.owns_lock()) return false;
-    return !pool || !hasTrackedWork(*pool, false);
+    if (!lock.owns_lock()) {
+        if (logPending) fprintf(stderr, "[M0b] Drain could not inspect capture state\n");
+        return false;
+    }
+    if (!pool) return true;
+    bool pending = pool->uncertain;
+    if (pending && logPending) fprintf(stderr, "[M0b] Drain has an uncertain Vulkan submission\n");
+    // GPU release follows the last read. The feedback handler retains its resources while logging asynchronously.
+    for (const Slot &slot : pool->slots) {
+        for (const Frame *frame : {&slot.current, &slot.previous}) {
+            if (!frame->id || (hasProducerCompleted(slot, *frame) && hasConsumerCompleted(slot, *frame, false))) continue;
+            pending = true;
+            if (logPending) {
+                fprintf(stderr, "[M0b] Drain pending frame %llu ready=%llu/%llu release=%llu/%llu queued=%d feedback=%d\n",
+                        (unsigned long long)frame->id, (unsigned long long)slot.readyEvent.signaledValue,
+                        (unsigned long long)frame->producerValue, (unsigned long long)slot.releaseEvent.signaledValue,
+                        (unsigned long long)frame->readyValue, frame->consumerQueued, frame->consumerComplete);
+            }
+        }
+    }
+    return !pending;
 }
 
 bool RAYM0bFrameRetireDevice(VkDevice device) {
     std::lock_guard lock(poolMutex);
     if (!pool || pool->device != device) return true;
     reap(*pool);
-    if (hasTrackedWork(*pool, true)) {
+    if (hasTrackedWork(*pool)) {
         pool->disabled = true;
         fprintf(stderr, "[M0b] Retaining device with unresolved frame work, restart required\n");
         return false;
