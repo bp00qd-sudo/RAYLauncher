@@ -32,6 +32,8 @@ gradle -p metal4/fabric check build
 
 2026-12-05，iPhone 16（iOS 27.3 build `24C5049f`），SideStore 自签，启动器 `e1140e91`。原版 26.3 已运行 SDL 日志回调，选中 Vulkan 与 MoltenVK 1.4.2，并创建 SDL UIKit 窗口。游戏调用桌面 macOS 菜单接口时因 JNA 加载失败而退出，主菜单、游戏世界和实际帧呈现仍待复测。
 
+同日，`6dd00b1a` 在同一设备上进入原版主菜单，触控未能操作菜单。后续构建统一使用 SDL 的逻辑坐标处理窗口尺寸与菜单点击，并保留 Metal 图层的原始像素尺寸。复测全分辨率横屏时，检查 SDL 窗口为 `852×393` 点，Vulkan 交换链为 `2556×1179` 像素。停留在主菜单时，日志应停止重复创建同尺寸交换链。
+
 1. **原版 26.3。** 创建干净实例。启动器会在启动时把 `preferredGraphicsBackend:"vulkan"` 写入实例的 `options.txt`。进入世界并移动视角，检查触控、键盘、旋转、退回标题页和重新进世界。保存实际 Vulkan 和 MoltenVK v1.4.2 的游戏日志。游戏可能从 Vulkan 回退到 OpenGL，验收以本次日志为准。
 2. **Fabric 诊断。** 使用 Fabric Loader `0.19.5` 和诊断模组进入世界。日志应有 `Native ABI no-op (passed=true)`，且 `[AmethystM0a] Live world render` 显示 Minecraft `26.3`、Vulkan、MoltenVK、Java 25 和 LWJGL `3.4.3`。保留 Sodium 的 LWJGL 版本检查。
 3. **Sodium。** 加入 Fabric API `0.166.2+26.3` 和 Sodium `0.9.2+mc26.3`。在地形可见的世界移动并等待加载，日志应有 `Sodium world state (initialized=true, visibleChunks=…)`，其中可见区块数大于零。

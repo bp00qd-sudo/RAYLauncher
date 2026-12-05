@@ -25,6 +25,7 @@
 #include "utils.h"
 
 #include <dlfcn.h>
+#include <math.h>
 
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
 #define MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT        6
@@ -374,19 +375,34 @@ static GameSurfaceView* pojavWindow;
 }
 
 - (void)updateSavedResolution {
-    for (UIWindowScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
-        self.screenScale = scene.screen.scale;
-        if (scene.session.role != UIWindowSceneSessionRoleApplication) {
-            break;
+    BOOL minecraft26 = usesMinecraft26Runtime(self.metadata);
+    UIScreen *hostScreen = minecraft26 ? self.surfaceView.window.screen : nil;
+    if (hostScreen) {
+        self.screenScale = hostScreen.scale;
+    } else {
+        for (UIWindowScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
+            self.screenScale = scene.screen.scale;
+            if (scene.session.role != UIWindowSceneSessionRoleApplication) {
+                break;
+            }
         }
     }
 
     if (self.surfaceView.superview != nil) {
-        self.surfaceView.frame = self.surfaceView.superview.frame;
+        self.surfaceView.frame = minecraft26 ? self.surfaceView.superview.bounds : self.surfaceView.superview.frame;
     }
 
     resolutionScale = getPrefFloat(@"video.resolution") / 100.0;
     self.surfaceView.layer.contentsScale = self.screenScale * resolutionScale;
+
+    if (minecraft26) {
+        CGSize size = self.surfaceView.layer.bounds.size;
+        CGFloat scale = self.surfaceView.layer.contentsScale;
+        physicalWidth = (int)nearbyint(size.width * self.screenScale);
+        physicalHeight = (int)nearbyint(size.height * self.screenScale);
+        CallbackBridge_nativeSendScreenSize((int)nearbyint(size.width * scale), (int)nearbyint(size.height * scale));
+        return;
+    }
 
     physicalWidth = roundf(self.surfaceView.frame.size.width * self.screenScale);
     physicalHeight = roundf(self.surfaceView.frame.size.height * self.screenScale);
@@ -577,7 +593,8 @@ static GameSurfaceView* pojavWindow;
 
 - (void)sendTouchEvent:(UITouch *)touchEvent withUIEvent:(UIEvent *)uievent withEvent:(int)event
 {
-    CGPoint locationInView = [touchEvent locationInView:self.rootView];
+    UIView *inputView = usesMinecraft26Runtime(self.metadata) ? self.surfaceView : self.rootView;
+    CGPoint locationInView = [touchEvent locationInView:inputView];
 
     //if (touchEvent.view == self.surfaceView) {
         switch (event) {
@@ -621,7 +638,7 @@ static GameSurfaceView* pojavWindow;
             if ([self isTouchInactive:self.primaryTouch]) return; // FIXME: should be? ACTION_UP will never be sent
             if (event == ACTION_MOVE && isGrabbing) {
                 event = ACTION_MOVE_MOTION;
-                CGPoint prevLocationInView = [touchEvent previousLocationInView:self.rootView];
+                CGPoint prevLocationInView = [touchEvent previousLocationInView:inputView];
                 locationInView.x -= prevLocationInView.x;
                 locationInView.y -= prevLocationInView.y;
             }
@@ -710,16 +727,19 @@ static GameSurfaceView* pojavWindow;
         }
     }
     
-    if (!self.shouldTriggerClick) return;
+    BOOL sdlMenu = !isGrabbing && usesMinecraft26Runtime(self.metadata);
+    if (!self.shouldTriggerClick && !sdlMenu) return;
 
     if (sender.state == UIGestureRecognizerStateRecognized) {
-        if (currentHotbarSlot == -1) {
-            if (!self.enableMouseGestures) return;
-            CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
-                GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 1, 0);
+        if (currentHotbarSlot == -1 || sdlMenu) {
+            if (!sdlMenu && !self.enableMouseGestures) return;
+            if (sdlMenu) {
+                [self sendTouchPoint:[sender locationInView:self.surfaceView] withEvent:ACTION_DOWN];
+            }
+            int button = isGrabbing ? GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT;
+            CallbackBridge_nativeSendMouseButton(button, 1, 0);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
-                    GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 0, 0);
+                CallbackBridge_nativeSendMouseButton(button, 0, 0);
             });
         } else {
             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 1, 0);

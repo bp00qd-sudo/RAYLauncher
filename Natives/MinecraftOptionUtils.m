@@ -12,6 +12,8 @@
 @implementation MinecraftOptionUtils
 
 + (BOOL)setupOptionsAtGameDir:(NSString *)gameDir
+                windowWidth:(int)width
+               windowHeight:(int)height
                 preferVulkan:(BOOL)preferVulkan
                         error:(NSError **)error {
     NSAssert(windowWidth > 0 && windowHeight > 0, @"called before setting windowWidth/windowHeight?");
@@ -23,8 +25,8 @@
     }
     [options applyMCGuiScale];
     [options setKey:@"fullscreen" value:@"false"];
-    [options setKey:@"overrideWidth" value:@(windowWidth).stringValue];
-    [options setKey:@"overrideHeight" value:@(windowHeight).stringValue];
+    [options setKey:@"overrideWidth" value:@(width).stringValue];
+    [options setKey:@"overrideHeight" value:@(height).stringValue];
     if (preferVulkan) {
         [options setKey:@"preferredGraphicsBackend" value:@"\"vulkan\""];
     }

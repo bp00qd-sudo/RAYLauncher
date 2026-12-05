@@ -119,6 +119,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
     NSString *frameworksPath = [bundlePath stringByAppendingPathComponent:@"Frameworks"];
     NSString *native26Path = [frameworksPath stringByAppendingPathComponent:@"minecraft26"];
     NSString *agent26Path = [bundlePath stringByAppendingPathComponent:@"raylauncher-minecraft26-agent.jar"];
+    __block int optionWidth = windowWidth;
+    __block int optionHeight = windowHeight;
     if (minecraft26) {
         if (@available(iOS 26.0, *)) {
             if (![fm fileExistsAtPath:[java26Path stringByAppendingPathComponent:@"runtime.json"]] ||
@@ -140,10 +142,14 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
         setenv("SDL_VULKAN_LIBRARY", [native26Path stringByAppendingPathComponent:@"libMoltenVK.dylib"].UTF8String, 1);
         __block NSString *sdlError = nil;
         void (^attachSDL)(void) = ^{
+            GameSurfaceView *surface = SurfaceViewController.surface;
             NSString *error = nil;
-            RAYSDLPrepare(SurfaceViewController.surface,
+            RAYSDLPrepare(surface,
                           [native26Path stringByAppendingPathComponent:@"libSDL3.dylib"], &error);
             sdlError = error;
+            // Minecraft's SDL window and pointer use points. The swapchain uses pixels.
+            optionWidth = (int)surface.bounds.size.width;
+            optionHeight = (int)surface.bounds.size.height;
         };
         if (NSThread.isMainThread) {
             attachSDL();
@@ -289,7 +295,8 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
 
     // Setup options.txt
     NSError *optionsError = nil;
-    if (![MinecraftOptionUtils setupOptionsAtGameDir:gameDir preferVulkan:minecraft26 error:&optionsError]) {
+    if (![MinecraftOptionUtils setupOptionsAtGameDir:gameDir windowWidth:optionWidth windowHeight:optionHeight
+                                       preferVulkan:minecraft26 error:&optionsError]) {
         NSString *message = [NSString stringWithFormat:@"Could not prepare options.txt in %@: %@", gameDir, optionsError.localizedDescription];
         NSLog(@"[JavaLauncher] %@", message);
         if (minecraft26) {
@@ -297,6 +304,9 @@ int launchJVM(NSString *username, id launchTarget, int width, int height, int mi
             showDialog(localize(@"Error", nil), message);
             return 1;
         }
+    }
+    if (minecraft26) {
+        NSLog(@"[RAYLauncher] SDL window %dx%d pt, drawable %dx%d px", optionWidth, optionHeight, width, height);
     }
     
     int margc = -1;

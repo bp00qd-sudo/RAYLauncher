@@ -439,11 +439,12 @@
  
  #include "SDL_uikitvideo.h"
  #include "SDL_uikitevents.h"
-@@ -35,6 +38,90 @@
+@@ -35,6 +38,91 @@
  #include "SDL_uikitopenglview.h"
  
  #include <Foundation/Foundation.h>
 +#include <QuartzCore/CAMetalLayer.h>
++#include <math.h>
 +
 +// The launcher supplies its existing game view and retains it for the game's lifetime.
 +static __weak UIView *RAYHostView;
@@ -530,7 +531,7 @@
  
  @implementation SDL_UIKitWindowData
  
-@@ -128,6 +215,25 @@
+@@ -128,6 +216,25 @@ static bool SetupWindowData(SDL_VideoDevice *_this, SDL_Window *window, UIWindow
  
  bool UIKit_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_PropertiesID create_props)
  {
@@ -556,18 +557,18 @@
      @autoreleasepool {
          SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
          SDL_UIKitDisplayData *data = (__bridge SDL_UIKitDisplayData *)display->internal;
-@@ -236,7 +342,9 @@
+@@ -235,5 +342,10 @@ void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
+ void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
  {
++    if (window == RAYWindow) {
++        UIWindowScene *scene = RAYHostView.window.windowScene;
++        RAYSDL_Focus(scene.activationState == UISceneActivationStateForegroundActive);
++        return;
++    }
      @autoreleasepool {
          SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
--        [data.uiwindow makeKeyAndVisible];
-+        if (window != RAYWindow) {
-+            [data.uiwindow makeKeyAndVisible];
-+        }
- 
-         // Make this window the current mouse focus for touch input
-         SDL_VideoDisplay *display = SDL_GetVideoDisplayForWindow(window);
-@@ -253,6 +361,10 @@
+         [data.uiwindow makeKeyAndVisible];
+@@ -253,6 +365,10 @@ void UIKit_ShowWindow(SDL_VideoDevice *_this, SDL_Window *window)
  
  void UIKit_HideWindow(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -578,7 +579,7 @@
      @autoreleasepool {
          SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
          data.uiwindow.hidden = YES;
-@@ -272,6 +384,9 @@
+@@ -272,6 +388,9 @@ void UIKit_RaiseWindow(SDL_VideoDevice *_this, SDL_Window *window)
  
  static void UIKit_UpdateWindowBorder(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -588,7 +589,7 @@
      SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
      SDL_uikitviewcontroller *viewcontroller = data.viewcontroller;
  
-@@ -335,6 +450,14 @@
+@@ -335,6 +454,14 @@ void UIKit_UpdatePointerLock(SDL_VideoDevice *_this, SDL_Window *window)
  
  void UIKit_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
  {
@@ -603,15 +604,19 @@
      @autoreleasepool {
          if (window->internal != NULL) {
              SDL_UIKitWindowData *data = (__bridge SDL_UIKitWindowData *)window->internal;
-@@ -365,6 +488,13 @@
+@@ -365,6 +492,17 @@ void UIKit_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window)
  
  void UIKit_GetWindowSizeInPixels(SDL_VideoDevice *_this, SDL_Window *window, int *w, int *h)
  {
 +    if (window == RAYWindow) {
-+        CGFloat scale = RAYHostView.layer.contentsScale;
-+        CGSize size = RAYHostView.bounds.size;
-+        *w = (int)lround(size.width * scale) & ~1;
-+        *h = (int)lround(size.height * scale) & ~1;
++        CALayer *layer = RAYHostView.layer;
++        CGFloat scale = layer.contentsScale;
++        CGSize size = layer.bounds.size;
++        double width = size.width * scale;
++        double height = size.height * scale;
++        // Match MoltenVK's half-to-even rounding of the natural drawable extent.
++        *w = (int)(width - remainder(width, 1.0));
++        *h = (int)(height - remainder(height, 1.0));
 +        return;
 +    }
      @autoreleasepool {
