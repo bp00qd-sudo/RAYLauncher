@@ -53,6 +53,7 @@ struct HandoffTiming {
     size_t recorded = 0;
     size_t resolved = 0;
     size_t valid = 0;
+    bool loggedInvalidSample = false;
     bool reported = false;
 };
 
@@ -69,6 +70,7 @@ struct Frame {
     uint64_t producerValue = 0;
     uint64_t waitedRelease = 0;
     size_t handoffSample = 0;
+    bool handoffEndRecorded = false;
     bool aborted = false;
     bool recordingDiscarded = false;
     bool consumerQueued = false;
@@ -216,7 +218,8 @@ bool initializeHandoffTiming(Pool &target, PFN_vkGetPhysicalDeviceProperties get
     VkPhysicalDeviceProperties properties{};
     getProperties(target.physicalDevice, &properties);
     timing.frequency = [target.metal queryTimestampFrequency];
-    if (!timing.frequency || std::abs(properties.limits.timestampPeriod * (double)timing.frequency - 1e9) > 1e6 ||
+    if (!timing.frequency || !std::isfinite(properties.limits.timestampPeriod) ||
+            std::abs(properties.limits.timestampPeriod * (double)timing.frequency - 1e9) > 1e6 ||
             [target.metal sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] != sizeof(MTL4TimestampHeapEntry)) {
         fprintf(stderr, "[M0b Handoff] Timestamp units unavailable (Vulkan %.6g ns/tick, Metal %llu ticks/s)\n",
                 properties.limits.timestampPeriod, (unsigned long long)timing.frequency);
@@ -240,7 +243,7 @@ bool initializeHandoffTiming(Pool &target, PFN_vkGetPhysicalDeviceProperties get
     VkQueryPoolCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     createInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    createInfo.queryCount = handoffSampleCount;
+    createInfo.queryCount = 2 * handoffSampleCount;
     VkQueryPool queries = VK_NULL_HANDLE;
     if (timing.create(target.device, &createInfo, nullptr, &queries) != VK_SUCCESS) return false;
     timing.queryPool = queries;
@@ -262,19 +265,28 @@ void collectHandoffTiming(Pool &target) {
     while (timing.resolved < timing.recorded) {
         HandoffSample &sample = timing.samples[timing.resolved];
         if (!sample.completed) break;
-        uint64_t producer = 0;
+        uint64_t producer[2]{};
         if (sample.metalEnd) {
-            VkResult result = timing.results(target.device, timing.queryPool, (uint32_t)timing.resolved,
-                1, sizeof(producer), &producer, sizeof(producer), VK_QUERY_RESULT_64_BIT);
+            VkResult result = timing.results(target.device, timing.queryPool, (uint32_t)(2 * timing.resolved),
+                2, sizeof(producer), producer, sizeof(producer[0]), VK_QUERY_RESULT_64_BIT);
             if (result == VK_NOT_READY) break;
-            if (result != VK_SUCCESS) producer = 0;
+            if (result != VK_SUCCESS) producer[1] = 0;
         }
         ++timing.resolved;
-        if (!producer || !sample.clockBefore || producer < sample.clockBefore || sample.metalBegin < producer ||
-                sample.metalEnd < sample.metalBegin || sample.clockAfter < sample.metalEnd) continue;
+        // MoltenVK assigns both queries the same CPU time if hardware counter sampling is unavailable.
+        if (!sample.clockBefore || producer[0] < sample.clockBefore || producer[0] >= producer[1] ||
+                sample.metalBegin < producer[1] || sample.metalEnd < sample.metalBegin || sample.clockAfter < sample.metalEnd) {
+            if (!timing.loggedInvalidSample) {
+                timing.loggedInvalidSample = true;
+                fprintf(stderr, "[M0b Handoff] Invalid timestamps: clock-before=%llu copy=[%llu,%llu] Metal=[%llu,%llu] clock-after=%llu\n",
+                        (unsigned long long)sample.clockBefore, (unsigned long long)producer[0], (unsigned long long)producer[1],
+                        (unsigned long long)sample.metalBegin, (unsigned long long)sample.metalEnd, (unsigned long long)sample.clockAfter);
+            }
+            continue;
+        }
         const double msPerTick = 1000.0 / timing.frequency;
-        timing.queueMs[timing.valid] = (sample.metalBegin - producer) * msPerTick;
-        timing.readDoneMs[timing.valid] = (sample.metalEnd - producer) * msPerTick;
+        timing.queueMs[timing.valid] = (sample.metalBegin - producer[1]) * msPerTick;
+        timing.readDoneMs[timing.valid] = (sample.metalEnd - producer[1]) * msPerTick;
         ++timing.valid;
     }
     if (timing.resolved != handoffSampleCount) return;
@@ -695,6 +707,10 @@ bool submitConsumer(Pool &target, Slot &slot, Frame &frame) {
     [arguments setTexture:slot.depth.texture.gpuResourceID atIndex:1];
     [commands beginCommandBufferWithAllocator:allocator];
     [commands useResidencySet:residency];
+    if (frame.handoffSample && !frame.handoffEndRecorded) {
+        target.handoff->samples[frame.handoffSample - 1].completed = true;
+        frame.handoffSample = 0;
+    }
     id<MTL4CounterHeap> counters = frame.handoffSample ? target.handoff->metalCounters : nil;
     const NSUInteger counterBase = counters ? 2 * (frame.handoffSample - 1) : 0;
     if (counters) [commands writeTimestampIntoHeap:counters atIndex:counterBase];
@@ -867,7 +883,7 @@ void RAYM0bFrameAbort(uint64_t ticket, bool recordingDiscarded) {
     }
 }
 
-void RAYM0bFrameMarkHandoff(uint64_t ticket, VkCommandBuffer commands, uint64_t generation,
+void RAYM0bFrameMarkHandoff(uint64_t ticket, VkCommandBuffer commands, bool afterCopy, uint64_t generation,
                            PFN_vkGetPhysicalDeviceProperties getProperties) {
     @autoreleasepool {
         std::lock_guard lock(poolMutex);
@@ -878,15 +894,21 @@ void RAYM0bFrameMarkHandoff(uint64_t ticket, VkCommandBuffer commands, uint64_t 
             return;
         }
         HandoffTiming &timing = *pool->handoff;
-        if (!timing.queryPool || timing.recorded == handoffSampleCount) return;
+        if (!timing.queryPool) return;
         for (Slot &slot : pool->slots) {
             Frame &frame = slot.current;
-            if (frame.id != ticket || frame.aborted || frame.handoffSample) continue;
-            const uint32_t query = (uint32_t)timing.recorded;
-            timing.samples[query].clockBefore = sampleGpuClock(pool->metal);
-            timing.reset(commands, timing.queryPool, query, 1);
-            timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
-            frame.handoffSample = ++timing.recorded;
+            if (frame.id != ticket || frame.aborted) continue;
+            if (afterCopy && frame.handoffSample && !frame.handoffEndRecorded) {
+                const uint32_t query = (uint32_t)(2 * (frame.handoffSample - 1) + 1);
+                timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
+                frame.handoffEndRecorded = true;
+            } else if (!afterCopy && !frame.handoffSample && timing.recorded < handoffSampleCount) {
+                const uint32_t query = (uint32_t)(2 * timing.recorded);
+                timing.samples[timing.recorded].clockBefore = sampleGpuClock(pool->metal);
+                timing.reset(commands, timing.queryPool, query, 2);
+                timing.write(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing.queryPool, query);
+                frame.handoffSample = ++timing.recorded;
+            }
             return;
         }
     }

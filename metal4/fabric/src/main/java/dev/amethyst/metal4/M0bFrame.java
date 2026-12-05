@@ -163,10 +163,11 @@ public final class M0bFrame {
         try {
             commands = encoder.allocateAndBeginTransientCommandBuffer();
             try (MemoryStack stack = MemoryStack.stackPush()) {
+                if (measureHandoff) markHandoff(ticket, commands, false);
                 copyImage(commands, stack, capture.color().vkImage(), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT,
                     capture.width(), capture.height());
             }
-            if (measureHandoff) markHandoff(ticket, commands);
+            if (measureHandoff) markHandoff(ticket, commands, true);
             checkEnd(commands);
         } catch (RuntimeException | LinkageError error) {
             nativeAbort(ticket.id(), false);
@@ -259,9 +260,9 @@ public final class M0bFrame {
         LOGGER.warn("[M0b] World capture disabled", error);
     }
 
-    private static void markHandoff(Ticket ticket, VkCommandBuffer commands) {
+    private static void markHandoff(Ticket ticket, VkCommandBuffer commands, boolean afterCopy) {
         try {
-            if (nativeMarkHandoff(ticket.id(), commands.address())) return;
+            if (nativeMarkHandoff(ticket.id(), commands.address(), afterCopy)) return;
         } catch (UnsatisfiedLinkError ignored) {
             // Earlier launcher builds only expose the capture JNI methods.
         }
@@ -272,5 +273,5 @@ public final class M0bFrame {
     private static native boolean nativeOpen(String shimPath);
     private static native long[] nativeBegin(int colorFormat, int depthFormat, int width, int height);
     private static native void nativeAbort(long id, boolean recordingDiscarded);
-    private static native boolean nativeMarkHandoff(long id, long commandBuffer);
+    private static native boolean nativeMarkHandoff(long id, long commandBuffer, boolean afterCopy);
 }

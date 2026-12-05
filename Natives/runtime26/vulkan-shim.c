@@ -518,7 +518,7 @@ EXPORT void RAYVulkanM0bAbort(uint64_t id, bool recordingDiscarded) {
     RAYM0bFrameAbort(id, recordingDiscarded);
 }
 
-EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer) {
+EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer, bool afterCopy) {
     if (atomic_load(&m0bMode) != M0B_PIPELINE || atomic_load(&m0bVerifyReuse)) return;
     VkInstance instance = atomic_load(&m0bInstance);
     if (!instance) return;
@@ -529,7 +529,7 @@ EXPORT void RAYVulkanM0bMarkHandoff(uint64_t id, uintptr_t commandBuffer) {
     }
     PFN_vkGetPhysicalDeviceProperties getProperties = (PFN_vkGetPhysicalDeviceProperties)
         driver.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties");
-    RAYM0bFrameMarkHandoff(id, (VkCommandBuffer)commandBuffer, current >> 32, getProperties);
+    RAYM0bFrameMarkHandoff(id, (VkCommandBuffer)commandBuffer, afterCopy, current >> 32, getProperties);
     leaveDriver();
 }
 
