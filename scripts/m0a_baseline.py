@@ -42,7 +42,7 @@ ARTIFACTS = {
     "fabric-profile": Artifact(
         "0.19.5-26.3", "fabric-loader-0.19.5-26.3.json",
         "https://meta.fabricmc.net/v2/versions/loader/26.3/0.19.5/profile/json",
-        "sha256", "38302a0ed02f3d8df2da5e3824c56b6f008e6fe6b0bee320352dbbf50b755735",
+        "sha256-fabric-profile", "b607511943b20dc1aec2549b6e3a520faa636aa79ee9acfd6041677916f9b1a5",
     ),
     "fabric-loader": Artifact(
         "0.19.5", "fabric-loader-0.19.5.jar",
@@ -135,7 +135,17 @@ def file_digest(path, algorithm="sha256"):
 
 
 def verify(path, artifact):
-    digest = file_digest(path, artifact.algorithm)
+    if artifact.algorithm == "sha256-fabric-profile":
+        # Fabric regenerates these timestamps even when the Loader profile is unchanged.
+        profile = json.loads(path.read_bytes())
+        if not isinstance(profile, dict):
+            raise ValueError(f"{artifact.filename}: expected a JSON object")
+        for field in ("time", "releaseTime"):
+            profile.pop(field, None)
+        canonical = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(canonical).hexdigest()
+    else:
+        digest = file_digest(path, artifact.algorithm)
     if digest != artifact.digest:
         raise ValueError(f"{artifact.filename}: {artifact.algorithm} mismatch ({digest})")
 

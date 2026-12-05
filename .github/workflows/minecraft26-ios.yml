@@ -52,7 +52,8 @@ jobs:
         run: |
           cache="$PWD/depends/m0a"
           runtime="$PWD/depends/minecraft26"
-          python3 scripts/m0a_baseline.py --download "$cache"
+          python3 scripts/m0a_baseline.py --download "$cache" \
+            --only minecraft-manifest --only minecraft-client --only java-ios --only moltenvk
           mkdir -p "$runtime/agent-classes"
           javac -d "$runtime/agent-classes" JavaApp/minecraft26/src/net/kdt/pojavlaunch/MacosCompatibilityAgent.java
           agent="$runtime/raylauncher-minecraft26-agent.jar"
