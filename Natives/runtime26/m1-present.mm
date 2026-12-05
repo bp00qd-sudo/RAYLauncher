@@ -431,8 +431,8 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
     Presenter &state = presenter();
     std::deque<Frame> dropped;
     {
-        std::lock_guard lock(state.mutex);
-        if (link != state.link || !state.active || state.failed) return;
+        std::unique_lock lock(state.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || link != state.link || !state.active || state.failed) return;
         state.token = true;
         state.displayTick.notify_all();
         if (!idle(state) || !update.drawable) {

@@ -1,6 +1,7 @@
 #include "jni.h"
 #include <dlfcn.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 static uint64_t (*createSurface)(uintptr_t, uintptr_t);
