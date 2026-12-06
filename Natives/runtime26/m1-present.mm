@@ -466,7 +466,7 @@ void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
         MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
         descriptor.initialCapacity = workSlotCount;
         resources->residency = [device newResidencySetWithDescriptor:descriptor error:&error];
-        for (id<MTLTexture> &texture : resources->colors) {
+        for (id<MTLTexture> __strong &texture : resources->colors) {
             texture = [device newTextureWithDescriptor:textureDescriptor];
             texture.label = @"RAYLauncher MetalFX spatial output";
             if (texture) [resources->residency addAllocation:texture];
