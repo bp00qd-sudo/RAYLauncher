@@ -24,7 +24,7 @@ void RAYM1PresentSetLayer(CAMetalLayer *layer);
 bool RAYM1PresentClaim(id<MTLDevice> device);
 bool RAYM1PresentIsReady(id<MTLDevice> device);
 // On success the presenter owns the GPU release. Otherwise the caller retires the frame.
-bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_t readyValue,
+bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLResidencySet> residency, id<MTLSharedEvent> ready, uint64_t readyValue,
     id<MTLSharedEvent> release, uint64_t releaseValue, uint64_t frameID, uint64_t generation,
     uint32_t outputWidth, uint32_t outputHeight, uint32_t mode);
 #endif

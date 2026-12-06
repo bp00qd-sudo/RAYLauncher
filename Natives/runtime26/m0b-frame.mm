@@ -1108,6 +1108,7 @@ struct PresentSlot {
 
 struct PresentPool {
     Pool resources;
+    id<MTLResidencySet> colorResidency = nil;
     VkPhysicalDeviceMemoryProperties memory{};
     std::array<PresentSlot, 2> slots;
     uint32_t width = 0;
@@ -1117,6 +1118,7 @@ struct PresentPool {
     uint64_t busy = 0;
 
     void clearImages() {
+        colorResidency = nil;
         for (PresentSlot &slot : slots) {
             if (slot.lowColor.handle) resources.driver.destroyImage(resources.device, slot.lowColor.handle, nullptr);
             if (slot.lowColor.memory) resources.driver.freeMemory(resources.device, slot.lowColor.memory, nullptr);
@@ -1172,6 +1174,10 @@ bool allocatePresent(PresentPool &target, uint32_t width, uint32_t height, bool 
     Pool &resources = target.resources;
     resources.width = width;
     resources.height = height;
+    MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+    descriptor.initialCapacity = target.slots.size() * (low ? 2 : 1);
+    target.colorResidency = [resources.metal newResidencySetWithDescriptor:descriptor error:nullptr];
+    if (!target.colorResidency) return false;
     NSMutableSet *events = [NSMutableSet setWithCapacity:4];
     for (Slot &slot : resources.slots) {
         if (!createImage(resources, slot.color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -1179,6 +1185,7 @@ bool allocatePresent(PresentPool &target, uint32_t width, uint32_t height, bool 
             !createTimeline(resources, slot.ready, slot.readyEvent)) return false;
         slot.releaseEvent = [resources.metal newSharedEvent];
         if (!slot.releaseEvent) return false;
+        [target.colorResidency addAllocation:slot.color.texture];
         [events addObject:slot.readyEvent];
         [events addObject:slot.releaseEvent];
     }
@@ -1188,10 +1195,12 @@ bool allocatePresent(PresentPool &target, uint32_t width, uint32_t height, bool 
         for (PresentSlot &slot : target.slots) {
             if (!createImage(resources, slot.lowColor, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                              MTLPixelFormatRGBA8Unorm, target.memory)) return false;
+            [target.colorResidency addAllocation:slot.lowColor.texture];
         }
         resources.width = width;
         resources.height = height;
     }
+    [target.colorResidency commit];
     return events.count == 4;
 }
 
@@ -1348,10 +1357,11 @@ static void observePresentSignal(const VkSemaphoreSubmitInfo &signal, VkResult r
         const uint32_t width = target.resources.width;
         const uint32_t height = target.resources.height;
         id<MTLTexture> color = low ? frame.lowColor.texture : slot.color.texture;
+        id<MTLResidencySet> residency = target.colorResidency;
         id<MTLSharedEvent> ready = slot.readyEvent;
         id<MTLSharedEvent> released = slot.releaseEvent;
         lock.unlock();
-        if (!RAYM1PresentPublish(color, ready, value, released, value, ticket, generation, width, height, mode)) {
+        if (!RAYM1PresentPublish(color, residency, ready, value, released, value, ticket, generation, width, height, mode)) {
             dropPresent(ticket);
         }
         return;

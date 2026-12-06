@@ -13,8 +13,11 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 
 @interface RAYM1DisplayDelegate : NSObject <CAMetalDisplayLinkDelegate>
 @end
@@ -23,7 +26,7 @@ namespace {
 
 constexpr size_t sampleCount = 120;
 constexpr size_t maxPendingFrames = 2;
-constexpr uint64_t maxInFlightPresents = 2;
+constexpr size_t workSlotCount = 2;
 constexpr auto acquireBudget = std::chrono::milliseconds(17);
 constexpr double hitchInterval = 0.025;
 constexpr double presentationTolerance = 0.008;
@@ -44,8 +47,15 @@ struct Extent {
     }
 };
 
+// Written by the serial presentation callbacks. A dropped upscale has no present sample.
+struct SpatialSample {
+    double spatialMs = 0.0;
+    double presentMs = 0.0;
+};
+
 struct Frame {
     id<MTLTexture> color;
+    id<MTLResidencySet> residency;
     id<MTLSharedEvent> ready;
     id<MTLSharedEvent> release;
     uint64_t readyValue;
@@ -55,6 +65,38 @@ struct Frame {
     Extent extent;
     uint32_t mode;
     double publishedAt;
+    int spatialSlot = -1;
+    std::shared_ptr<SpatialSample> sample;
+};
+
+struct WorkSlot {
+    id<MTL4CommandBuffer> commands = nil;
+    id<MTL4CommandAllocator> allocator = nil;
+    id<MTLBuffer> viewport = nil;
+    id<MTL4ArgumentTable> arguments = nil;
+    id<MTLResidencySet> residency = nil;
+    MTL4RenderPassDescriptor *pass = nil;
+    uint64_t doneValue = 0;
+    bool encoding = false;
+};
+
+struct QueueWork {
+    id<MTL4CommandQueue> queue = nil;
+    id<MTLSharedEvent> done = nil;
+    uint64_t submitted = 0;
+    std::array<WorkSlot, workSlotCount> slots;
+};
+
+struct SpatialSlot {
+    bool pending = false;
+    uint64_t presentValue = 0;
+};
+
+struct SpatialResources {
+    id<MTL4FXSpatialScaler> scaler = nil;
+    id<MTLResidencySet> residency = nil;
+    MTLTextureUsage inputUsage = MTLTextureUsageUnknown;
+    std::array<id<MTLTexture>, workSlotCount> colors{};
 };
 
 struct DisplayTiming {
@@ -96,8 +138,15 @@ struct Statistics {
     uint64_t submittedWaitingForProducer = 0;
     uint64_t drawRejected = 0;
     uint64_t encodeLate = 0;
+    uint64_t spatialSlotsBusy = 0;
     uint32_t lastDrawMode = 0;
     bool loggedSpatialFallback = false;
+};
+
+struct GpuSamples {
+    std::array<double, sampleCount> ms{};
+    size_t count = 0;
+    uint32_t mode = 0;
 };
 
 struct CompletionStatistics {
@@ -105,10 +154,10 @@ struct CompletionStatistics {
     uint64_t deadlineMisses = 0;
     double lastPresented = 0;
     std::array<double, sampleCount> displayMs{};
-    std::array<double, sampleCount> gpuMs{};
     size_t displayCount = 0;
-    size_t gpuCount = 0;
-    uint32_t gpuMode = 0;
+    GpuSamples gpu;
+    GpuSamples spatial;
+    GpuSamples present;
 };
 
 struct CompletionState {
@@ -121,19 +170,19 @@ struct CompletionState {
 
 struct Presenter {
     std::mutex mutex;
+    // Closure takes this gate exclusively. The two queues can submit independently.
+    std::shared_mutex submissionGate;
     std::condition_variable displayTick;
     CAMetalLayer *hostLayer = nil;
     CAMetalDisplayLink *link = nil;
     RAYM1DisplayDelegate *delegate = nil;
     id<MTLDevice> device = nil;
-    id<MTL4CommandQueue> queue = nil;
     id<MTLRenderPipelineState> pipeline = nil;
-    id<MTLSharedEvent> workDone = nil;
-    uint64_t workSubmitted = 0;
-    id<MTLSharedEvent> lastRelease = nil;
-    uint64_t lastReleaseValue = 0;
-    id<MTL4FXSpatialScaler> scaler = nil;
-    id<MTLTexture> scaledColor = nil;
+    QueueWork present;
+    QueueWork spatial;
+    std::array<SpatialSlot, workSlotCount> scaled;
+    std::shared_ptr<SpatialResources> spatialResources;
+    bool spatialEncoding = false;
     Extent spatialExtent;
     uint64_t preparation = 0;
     bool spatialPrepared = false;
@@ -141,6 +190,7 @@ struct Presenter {
     Statistics stats;
     CompletionState completion;
     std::atomic<uint64_t> lockMisses{0};
+    std::atomic<uint64_t> benchmarkEpoch{0};
     uint64_t generation = 0;
     uint64_t lastSelected = 0;
     bool active = false;
@@ -167,8 +217,57 @@ const char *modeName(uint32_t mode) {
 }
 
 bool idle(const Presenter &state) {
-    return (!state.workDone || state.workDone.signaledValue >= state.workSubmitted) &&
-        (!state.lastRelease || state.lastRelease.signaledValue >= state.lastReleaseValue);
+    for (const QueueWork *work : {&state.present, &state.spatial}) {
+        if (work->done && work->done.signaledValue < work->submitted) return false;
+        for (const WorkSlot &slot : work->slots) {
+            if (slot.encoding) return false;
+        }
+    }
+    return std::none_of(state.scaled.begin(), state.scaled.end(), [](const SpatialSlot &slot) { return slot.pending; });
+}
+
+// Private outputs are reusable after their queue tails. Raw Vulkan frames still need a drop notification.
+void discard(Presenter &state, const Frame &frame, std::deque<uint64_t> &drops) {
+    if (frame.spatialSlot >= 0) state.scaled[frame.spatialSlot].pending = false;
+    else drops.push_back(frame.id);
+    ++state.stats.dropped;
+}
+
+void discardPending(Presenter &state, std::deque<uint64_t> &drops) {
+    for (const Frame &frame : state.pending) discard(state, frame, drops);
+    state.pending.clear();
+}
+
+void dropSourceFrames(const std::deque<uint64_t> &drops) {
+    for (uint64_t id : drops) RAYM1PresentDropFrame(id);
+}
+
+bool prepareQueue(QueueWork &work, id<MTLDevice> device, bool composites, NSError **error) {
+    work.queue = [device newMTL4CommandQueue];
+    work.done = [device newSharedEvent];
+    if (!work.queue || !work.done) return false;
+    MTL4ArgumentTableDescriptor *arguments = [MTL4ArgumentTableDescriptor new];
+    arguments.maxBufferBindCount = 1;
+    arguments.maxTextureBindCount = 1;
+    MTLResidencySetDescriptor *residency = [MTLResidencySetDescriptor new];
+    residency.initialCapacity = 1;
+    for (WorkSlot &slot : work.slots) {
+        slot.commands = [device newCommandBuffer];
+        slot.allocator = [device newCommandAllocator];
+        if (!slot.commands || !slot.allocator) return false;
+        if (!composites) continue;
+        slot.viewport = [device newBufferWithLength:2 * sizeof(float) options:MTLResourceStorageModeShared];
+        slot.arguments = [device newArgumentTableWithDescriptor:arguments error:error];
+        slot.residency = [device newResidencySetWithDescriptor:residency error:error];
+        slot.pass = [MTL4RenderPassDescriptor new];
+        if (!slot.viewport || !slot.arguments || !slot.residency || !slot.pass) return false;
+        [slot.residency addAllocation:slot.viewport];
+        [slot.residency commit];
+        [slot.arguments setAddress:slot.viewport.gpuAddress atIndex:0];
+        slot.pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        slot.pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    }
+    return true;
 }
 
 dispatch_queue_t presentationCallbacks() {
@@ -267,17 +366,18 @@ void updatePaused() {
 
 void reportFailure(const char *reason) {
     Presenter &state = presenter();
-    std::deque<Frame> dropped;
+    std::deque<uint64_t> dropped;
     {
+        std::unique_lock gate(state.submissionGate);
         std::lock_guard lock(state.mutex);
         if (state.failed) return;
         state.failed = true;
         state.token = false;
-        state.pending.swap(dropped);
-        state.displayTick.notify_all();
+        discardPending(state, dropped);
     }
+    state.displayTick.notify_all();
     fprintf(stderr, "[M1 Present] %s\n", reason);
-    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    dropSourceFrames(dropped);
     updatePaused();
     RAYM1PresentFailed();
 }
@@ -352,30 +452,44 @@ void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
         scalerExtent.outputHeight = extent.inputHeight * 2;
         scaler = makeSpatial(device, compiler, scalerExtent);
     }
-    id<MTLTexture> texture = nil;
+    std::shared_ptr<SpatialResources> resources;
     if (scaler) {
         MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:spatialFormat
             width:scalerExtent.outputWidth height:scalerExtent.outputHeight mipmapped:NO];
         textureDescriptor.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
         textureDescriptor.storageMode = MTLStorageModePrivate;
-        texture = [device newTextureWithDescriptor:textureDescriptor];
-        texture.label = @"RAYLauncher MetalFX spatial output";
         scaler.inputContentWidth = extent.inputWidth;
         scaler.inputContentHeight = extent.inputHeight;
-        scaler.outputTexture = texture;
+        resources = std::make_shared<SpatialResources>();
+        resources->scaler = scaler;
+        resources->inputUsage = scaler.colorTextureUsage;
+        MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+        descriptor.initialCapacity = workSlotCount;
+        resources->residency = [device newResidencySetWithDescriptor:descriptor error:&error];
+        for (id<MTLTexture> &texture : resources->colors) {
+            texture = [device newTextureWithDescriptor:textureDescriptor];
+            texture.label = @"RAYLauncher MetalFX spatial output";
+            if (texture) [resources->residency addAllocation:texture];
+        }
+        if (!resources->residency ||
+            std::any_of(resources->colors.begin(), resources->colors.end(), [](id<MTLTexture> texture) { return !texture; })) {
+            resources.reset();
+        } else {
+            [resources->residency commit];
+        }
     }
 
+    const bool available = bool(resources);
     Presenter &state = presenter();
     {
         std::lock_guard lock(state.mutex);
         if (state.device != device || state.preparation != preparation) return;
-        state.scaler = texture ? scaler : nil;
-        state.scaledColor = texture;
+        state.spatialResources = std::move(resources);
         state.spatialPrepared = true;
     }
     fprintf(stderr, "[M1 Present] MetalFX spatial %s input=%ux%u output=%ux%u viewport=%ux%u\n",
-        texture ? "ready" : "unavailable, using Metal bilinear", extent.inputWidth, extent.inputHeight,
-        texture ? scalerExtent.outputWidth : 0, texture ? scalerExtent.outputHeight : 0,
+        available ? "ready" : "unavailable, using Metal bilinear", extent.inputWidth, extent.inputHeight,
+        available ? scalerExtent.outputWidth : 0, available ? scalerExtent.outputHeight : 0,
         extent.outputWidth, extent.outputHeight);
 }
 
@@ -437,144 +551,207 @@ void recordPresented(uint64_t frameID, uint64_t generation, double timestamp, do
         (unsigned long long)(deadlineMisses + stats.encodeLate), (unsigned long long)stats.dropped,
         (unsigned long long)stats.acquireTimeouts);
     fprintf(stderr, "[M1 Present] Scene totals queue-busy=%llu no-drawable=%llu no-frame=%llu "
-        "producer-wait-skipped=%llu submitted-waiting-for-producer=%llu draw-rejected=%llu encode-late=%llu lock-miss=%llu\n",
+        "producer-wait-skipped=%llu submitted-waiting-for-producer=%llu draw-rejected=%llu encode-late=%llu lock-miss=%llu "
+        "spatial-slots-busy=%llu\n",
         (unsigned long long)stats.queueBusy, (unsigned long long)stats.noDrawable,
         (unsigned long long)stats.noFrame, (unsigned long long)stats.producerWaitSkipped,
         (unsigned long long)stats.submittedWaitingForProducer, (unsigned long long)stats.drawRejected,
-        (unsigned long long)stats.encodeLate, (unsigned long long)lockMisses);
+        (unsigned long long)stats.encodeLate, (unsigned long long)lockMisses, (unsigned long long)stats.spatialSlotsBusy);
 }
 
-void recordGPU(uint64_t generation, uint32_t mode, double gpuMs, NSError *error) {
+bool addGpuSample(GpuSamples &series, uint32_t mode, double ms, std::array<double, sampleCount> &result) {
+    if (series.mode != mode) {
+        series.mode = mode;
+        series.count = 0;
+    }
+    series.ms[series.count++] = ms;
+    if (series.count != sampleCount) return false;
+    result = series.ms;
+    series.count = 0;
+    return true;
+}
+
+void recordGPU(const Frame &frame, uint64_t epoch, bool spatialStage, double ms, NSError *error) {
     if (error) {
         reportFailure(error.localizedDescription.UTF8String ?: "Metal presentation failed");
         return;
     }
-    if (!std::isfinite(gpuMs) || gpuMs <= 0.0) return;
+    if (!epoch || !std::isfinite(ms) || ms <= 0.0) return;
 
-    CompletionState &completion = presenter().completion;
-    std::array<double, sampleCount> samples;
+    Presenter &state = presenter();
+    std::array<double, sampleCount> stageSamples;
+    std::array<double, sampleCount> totalSamples;
+    bool stageReady = false;
+    bool totalReady = false;
     {
-        std::lock_guard lock(completion.mutex);
-        if (generation != completion.generation || !completion.benchmark) return;
+        std::lock_guard lock(state.completion.mutex);
+        if (frame.generation != state.completion.generation || !state.completion.active ||
+            !state.completion.benchmark || epoch != state.benchmarkEpoch.load(std::memory_order_relaxed)) return;
 
-        CompletionStatistics &stats = completion.stats;
-        if (stats.gpuMode != mode) {
-            stats.gpuMode = mode;
-            stats.gpuCount = 0;
+        CompletionStatistics &stats = state.completion.stats;
+        GpuSamples &series = spatialStage ? stats.spatial : stats.present;
+        stageReady = addGpuSample(series, frame.mode, ms, stageSamples);
+        if (frame.sample) {
+            (spatialStage ? frame.sample->spatialMs : frame.sample->presentMs) = ms;
+            if (frame.sample->spatialMs > 0.0 && frame.sample->presentMs > 0.0) {
+                totalReady = addGpuSample(stats.gpu, frame.mode, frame.sample->spatialMs + frame.sample->presentMs,
+                                          totalSamples);
+            }
+        } else if (frame.mode != RAYM1PresentSpatial) {
+            totalReady = addGpuSample(stats.gpu, frame.mode, ms, totalSamples);
         }
-        stats.gpuMs[stats.gpuCount++] = gpuMs;
-        if (stats.gpuCount != sampleCount) return;
-        samples = stats.gpuMs;
-        stats.gpuCount = 0;
     }
-    fprintf(stderr, "[M1 Present] Metal GPU P95=%.3f ms n=%zu mode=%s\n",
-        p95(samples), sampleCount, modeName(mode));
+    if (stageReady) {
+        fprintf(stderr, "[M1 Present] Metal GPU stage=%s P95=%.3f ms n=%zu mode=%s\n",
+            spatialStage ? "spatial" : "present", p95(stageSamples), sampleCount, modeName(frame.mode));
+    }
+    if (totalReady) {
+        fprintf(stderr, "[M1 Present] Metal GPU P95=%.3f ms n=%zu mode=%s\n",
+            p95(totalSamples), sampleCount, modeName(frame.mode));
+    }
 }
 
-bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update, const DisplayTiming &display) {
-    id<CAMetalDrawable> drawable = update.drawable;
-    id<MTLTexture> destination = drawable.texture;
-    if (!destination || destination.pixelFormat != drawableFormat) return false;
-    id<MTLResidencySet> drawableResidency = state.hostLayer.residencySet;
-    if (!drawableResidency) return false;
+void beginWork(WorkSlot &slot) {
+    // The queue tail for this slot has signaled, including any GPU use of its argument table.
+    [slot.allocator reset];
+    [slot.commands beginCommandBufferWithAllocator:slot.allocator];
+}
 
-    id<MTL4FXSpatialScaler> scaler = nil;
-    id<MTLTexture> source = frame.color;
-    uint32_t mode = frame.mode;
-    if (mode == RAYM1PresentSpatial) {
-        bool usable = state.scaler && state.spatialExtent == frame.extent &&
-            frame.color.pixelFormat == spatialFormat &&
-            (frame.color.usage & state.scaler.colorTextureUsage) == state.scaler.colorTextureUsage;
-        if (usable) {
-            scaler = state.scaler;
-            source = state.scaledColor;
-        } else {
-            mode = RAYM1PresentBilinear;
-            if (!state.stats.loggedSpatialFallback) {
-                state.stats.loggedSpatialFallback = true;
-                fprintf(stderr, "[M1 Present] Spatial input unavailable, drawing bilinear (format=%lu usage=%lu)\n",
-                    (unsigned long)frame.color.pixelFormat, (unsigned long)frame.color.usage);
+void enqueueFrame(Presenter &state, Frame frame, std::deque<uint64_t> &drops) {
+    if (state.pending.size() == maxPendingFrames) {
+        discard(state, state.pending.front(), drops);
+        state.pending.pop_front();
+    }
+    state.pending.push_back(std::move(frame));
+}
+
+bool enqueueSpatial(Presenter &state, Frame frame, int index, std::shared_ptr<SpatialResources> resources) {
+    QueueWork &work = state.spatial;
+    WorkSlot &slot = work.slots[index];
+    id<MTLTexture> output = resources->colors[index];
+    id<MTL4FXSpatialScaler> scaler = resources->scaler;
+    const uint64_t epoch = state.benchmarkEpoch.load(std::memory_order_relaxed);
+    if (epoch) frame.sample = std::make_shared<SpatialSample>();
+    beginWork(slot);
+    [slot.commands useResidencySet:frame.residency];
+    [slot.commands useResidencySet:resources->residency];
+    scaler.colorTexture = frame.color;
+    scaler.outputTexture = output;
+    [scaler encodeToCommandBuffer:slot.commands];
+    scaler.colorTexture = nil;
+    scaler.outputTexture = nil;
+    [slot.commands endCommandBuffer];
+
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        NSError *error = feedback.error;
+        const double ms = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
+        dispatch_async(presentationCallbacks(), ^{
+            (void)resources;
+            recordGPU(frame, epoch, true, ms, error);
+        });
+    }];
+
+    std::deque<uint64_t> dropped;
+    {
+        std::shared_lock gate(state.submissionGate);
+        uint64_t previous;
+        {
+            std::lock_guard lock(state.mutex);
+            if (!state.active || state.failed || !state.claimed || state.generation != frame.generation ||
+                state.spatialResources != resources || frame.id <= state.lastSelected ||
+                (!state.pending.empty() && frame.id <= state.pending.back().id)) {
+                slot.encoding = false;
+                state.spatialEncoding = false;
+                return false;
+            }
+            previous = work.submitted;
+        }
+
+        const uint64_t value = previous + 1;
+        const id<MTL4CommandBuffer> batch[] = {slot.commands};
+        [work.queue waitForEvent:frame.ready value:frame.readyValue];
+        // The scaler's internal resources can be reused only after its preceding encode has executed.
+        if (previous) [work.queue waitForEvent:work.done value:previous];
+        [work.queue commit:batch count:1 options:options];
+        [work.queue signalEvent:frame.release value:frame.releaseValue];
+        [work.queue signalEvent:work.done value:value];
+
+        frame.color = output;
+        frame.residency = resources->residency;
+        frame.ready = work.done;
+        frame.readyValue = value;
+        frame.release = nil;
+        frame.releaseValue = 0;
+        frame.spatialSlot = index;
+        {
+            std::lock_guard lock(state.mutex);
+            work.submitted = slot.doneValue = value;
+            slot.encoding = false;
+            state.spatialEncoding = false;
+            // A newer raw fallback could have arrived while this command buffer was enqueued.
+            if (frame.id > state.lastSelected && (state.pending.empty() || frame.id > state.pending.back().id)) {
+                state.scaled[index].pending = true;
+                enqueueFrame(state, std::move(frame), dropped);
+            } else {
+                ++state.stats.dropped;
             }
         }
     }
+    dropSourceFrames(dropped);
+    return true;
+}
 
-    id<MTL4CommandBuffer> commands = [state.device newCommandBuffer];
-    id<MTL4CommandAllocator> allocator = [state.device newCommandAllocator];
+bool draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLinkUpdate *update,
+          const DisplayTiming &display, bool waitingForProducer) {
+    id<CAMetalDrawable> drawable = update.drawable;
+    id<MTLTexture> destination = drawable.texture;
+    id<MTLResidencySet> drawableResidency = drawable.layer.residencySet;
+    if (!destination || destination.pixelFormat != drawableFormat || !drawableResidency ||
+        destination.width != frame.extent.outputWidth ||
+        destination.height != frame.extent.outputHeight) return false;
+
+    id<MTLTexture> source = frame.color;
     const double relativeAspect = (double)destination.width * source.height /
         ((double)destination.height * source.width);
     const float visibleFraction[] = { (float)std::min(relativeAspect, 1.0), (float)std::min(1.0 / relativeAspect, 1.0) };
-    id<MTLBuffer> viewportUniforms = [state.device newBufferWithBytes:visibleFraction length:sizeof(visibleFraction)
-        options:MTLResourceStorageModeShared];
-    MTL4ArgumentTableDescriptor *argumentDescriptor = [MTL4ArgumentTableDescriptor new];
-    argumentDescriptor.maxBufferBindCount = 1;
-    argumentDescriptor.maxTextureBindCount = 1;
-    NSError *error = nil;
-    id<MTL4ArgumentTable> arguments = [state.device newArgumentTableWithDescriptor:argumentDescriptor error:&error];
-    MTLResidencySetDescriptor *residencyDescriptor = [MTLResidencySetDescriptor new];
-    residencyDescriptor.initialCapacity = scaler ? 3 : 2;
-    id<MTLResidencySet> residency = [state.device newResidencySetWithDescriptor:residencyDescriptor error:&error];
-    if (!commands || !allocator || !viewportUniforms || !arguments || !residency) return false;
-
-    [residency addAllocation:frame.color];
-    [residency addAllocation:viewportUniforms];
-    if (scaler) [residency addAllocation:source];
-    [residency commit];
-    [arguments setAddress:viewportUniforms.gpuAddress atIndex:0];
-    [arguments setTexture:source.gpuResourceID atIndex:0];
-    [commands beginCommandBufferWithAllocator:allocator];
-    [commands useResidencySet:residency];
-    [commands useResidencySet:drawableResidency];
-    if (scaler) {
-        scaler.colorTexture = frame.color;
-        [scaler encodeToCommandBuffer:commands];
-        // Each encoded scaler pass has captured its resources. The callback retains the source.
-        scaler.colorTexture = nil;
-    }
-
-    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
-    pass.colorAttachments[0].texture = destination;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTL4RenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    std::memcpy(slot.viewport.contents, visibleFraction, sizeof(visibleFraction));
+    [slot.arguments setTexture:source.gpuResourceID atIndex:0];
+    beginWork(slot);
+    [slot.commands useResidencySet:slot.residency];
+    [slot.commands useResidencySet:frame.residency];
+    [slot.commands useResidencySet:drawableResidency];
+    slot.pass.colorAttachments[0].texture = destination;
+    id<MTL4RenderCommandEncoder> encoder = [slot.commands renderCommandEncoderWithDescriptor:slot.pass];
     if (!encoder) {
-        [commands endCommandBuffer];
+        slot.pass.colorAttachments[0].texture = nil;
+        [slot.commands endCommandBuffer];
         return false;
-    }
-    if (scaler) {
-        [encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment
-            visibilityOptions:MTL4VisibilityOptionDevice];
     }
     const MTLViewport viewport = {0.0, 0.0, (double)destination.width, (double)destination.height, 0.0, 1.0};
     [encoder setViewport:viewport];
     [encoder setRenderPipelineState:state.pipeline];
-    [encoder setArgumentTable:arguments atStages:MTLRenderStageFragment];
+    [encoder setArgumentTable:slot.arguments atStages:MTLRenderStageFragment];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
-    [commands endCommandBuffer];
+    slot.pass.colorAttachments[0].texture = nil;
+    [slot.commands endCommandBuffer];
 
-    // The display callback can miss its submission window while encoding.
-    if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
-        ++state.stats.encodeLate;
-        traceDisplayOutcome(display, "encode-late");
-        return false;
-    }
-
-    NSMutableArray *retained = [NSMutableArray arrayWithArray:@[state.queue, state.pipeline, commands, allocator,
-        arguments, viewportUniforms, residency, drawableResidency, drawable, frame.color, frame.ready, frame.release, state.workDone]];
-    if (scaler) [retained addObjectsFromArray:@[scaler, source]];
     const uint64_t frameID = frame.id;
     const uint64_t generation = frame.generation;
+    const uint64_t epoch = state.benchmarkEpoch.load(std::memory_order_relaxed);
     const double targetPresentation = update.targetPresentationTimestamp;
     const FrameTiming timing{display, frameID, frame.publishedAt, display.scene ? CACurrentMediaTime() : 0.0,
         display.scene && frame.ready.signaledValue >= frame.readyValue};
+    const Frame retainedFrame = frame;
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-        NSError *completionError = feedback.error;
+        NSError *error = feedback.error;
         const double gpuStart = feedback.GPUStartTime;
         const double gpuEnd = feedback.GPUEndTime;
-        dispatch_queue_t callbacks = timing.display.scene ? presentationCallbacks() : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
-        dispatch_async(callbacks, ^{
-            (void)retained.count;
+        dispatch_async(presentationCallbacks(), ^{
+            (void)drawable;
+            (void)drawableResidency;
             if (timing.display.scene && timing.display.scene == hitchTraceScene.load(std::memory_order_relaxed)) {
                 FrameFeedback &sample = frameFeedback(timing);
                 sample.gotGPU = true;
@@ -582,33 +759,58 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
                 sample.gpuEnd = gpuEnd;
                 traceFrame(timing, sample);
             }
-            recordGPU(generation, mode, (gpuEnd - gpuStart) * 1000.0, completionError);
-        });
-    }];
-    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        const double time = presented.presentedTime;
-        dispatch_async(presentationCallbacks(), ^{
-            if (timing.display.scene) tracePresented(timing, time);
-            recordPresented(frameID, generation, time, targetPresentation);
+            recordGPU(retainedFrame, epoch, false, (gpuEnd - gpuStart) * 1000.0, error);
         });
     }];
 
-    const id<MTL4CommandBuffer> batch[] = {commands};
-    [state.queue waitForEvent:frame.ready value:frame.readyValue];
-    [state.queue waitForDrawable:drawable];
-    [state.queue commit:batch count:1 options:options];
-    [state.queue signalEvent:frame.release value:frame.releaseValue];
-    [state.queue signalDrawable:drawable];
-    [state.queue signalEvent:state.workDone value:++state.workSubmitted];
-    [drawable present];
-    state.lastRelease = frame.release;
-    state.lastReleaseValue = frame.releaseValue;
-    ++state.stats.submitted;
-    if (state.stats.lastDrawMode != mode) {
-        state.stats.lastDrawMode = mode;
+    bool modeChanged;
+    {
+        std::shared_lock gate(state.submissionGate);
+        QueueWork &work = state.present;
+        uint64_t value;
+        {
+            std::lock_guard lock(state.mutex);
+            if (state.link == nil || !state.active || state.failed || frame.generation != state.generation) return false;
+            if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
+                ++state.stats.encodeLate;
+                traceDisplayOutcome(display, "encode-late");
+                return false;
+            }
+            value = work.submitted + 1;
+        }
+
+        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+            const double time = presented.presentedTime;
+            dispatch_async(presentationCallbacks(), ^{
+                if (timing.display.scene) tracePresented(timing, time);
+                recordPresented(frameID, generation, time, targetPresentation);
+            });
+        }];
+        const id<MTL4CommandBuffer> batch[] = {slot.commands};
+        [work.queue waitForEvent:frame.ready value:frame.readyValue];
+        [work.queue waitForDrawable:drawable];
+        [work.queue commit:batch count:1 options:options];
+        [work.queue signalDrawable:drawable];
+        if (frame.release) [work.queue signalEvent:frame.release value:frame.releaseValue];
+        [work.queue signalEvent:work.done value:value];
+        [drawable present];
+
+        {
+            std::lock_guard lock(state.mutex);
+            work.submitted = slot.doneValue = value;
+            slot.encoding = false;
+            if (frame.spatialSlot >= 0) state.scaled[frame.spatialSlot] = {false, value};
+            ++state.stats.submitted;
+            if (waitingForProducer) ++state.stats.submittedWaitingForProducer;
+            modeChanged = state.stats.lastDrawMode != frame.mode;
+            state.stats.lastDrawMode = frame.mode;
+        }
+    }
+    if (modeChanged) {
         fprintf(stderr, "[M1 Present] Drawable submitted mode=%s input=%ux%u output=%ux%u drawable=%lux%lu frame=%llu\n",
-            modeName(mode), frame.extent.inputWidth, frame.extent.inputHeight, frame.extent.outputWidth, frame.extent.outputHeight,
-            (unsigned long)destination.width, (unsigned long)destination.height, (unsigned long long)frame.id);
+            modeName(frame.mode), frame.extent.inputWidth, frame.extent.inputHeight, frame.extent.outputWidth,
+            frame.extent.outputHeight, (unsigned long)destination.width, (unsigned long)destination.height,
+            (unsigned long long)frame.id);
     }
     return true;
 }
@@ -616,7 +818,11 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
 void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
     Presenter &state = presenter();
     const DisplayTiming timing = displayTiming(update);
-    std::deque<Frame> dropped;
+    std::deque<uint64_t> dropped;
+    Frame frame{};
+    WorkSlot *slot = nullptr;
+    bool waitingForProducer = false;
+    const char *outcome = nullptr;
     {
         std::unique_lock lock(state.mutex, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -626,61 +832,58 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
         }
         if (link != state.link || !state.active || state.failed) return;
         state.token = true;
-        state.displayTick.notify_all();
         if (!update.drawable) {
             ++state.stats.noDrawable;
-            ++state.stats.repeated;
-            traceDisplayOutcome(timing, "no-drawable");
-            return;
-        }
-        if (state.pending.empty()) {
+            outcome = "no-drawable";
+        } else if (state.pending.empty()) {
             ++state.stats.noFrame;
-            ++state.stats.repeated;
-            traceDisplayOutcome(timing, "no-vulkan-frame");
-            return;
+            outcome = "no-vulkan-frame";
+        } else {
+            QueueWork &work = state.present;
+            const uint64_t completed = work.done.signaledValue;
+            const auto available = std::find_if(work.slots.begin(), work.slots.end(), [&](const WorkSlot &candidate) {
+                return !candidate.encoding && candidate.doneValue <= completed;
+            });
+            const auto selected = std::find_if(state.pending.rbegin(), state.pending.rend(), [](const Frame &candidate) {
+                return candidate.ready.signaledValue >= candidate.readyValue;
+            });
+            waitingForProducer = selected == state.pending.rend();
+            if (available == work.slots.end()) {
+                ++state.stats.queueBusy;
+                outcome = "metal-queue-busy";
+            } else if (waitingForProducer && completed < work.submitted) {
+                ++state.stats.producerWaitSkipped;
+                outcome = "producer-wait-skipped";
+            } else {
+                slot = &*available;
+                slot->encoding = true;
+                frame = waitingForProducer ? state.pending.front() : *selected;
+                while (state.pending.front().id != frame.id) {
+                    discard(state, state.pending.front(), dropped);
+                    state.pending.pop_front();
+                }
+                state.pending.pop_front();
+                state.lastSelected = frame.id;
+            }
         }
-
-        // Prefer the newest completed source. An idle queue can wait for one accepted Vulkan submission.
-        const auto selected = std::find_if(state.pending.rbegin(), state.pending.rend(), [](const Frame &frame) {
-            return frame.ready.signaledValue >= frame.readyValue;
-        });
-        const bool waitingForProducer = selected == state.pending.rend();
-        const Frame &candidate = waitingForProducer ? state.pending.front() : *selected;
-
-        const uint64_t completed = state.workDone.signaledValue;
-        const uint64_t inFlight = state.workSubmitted - std::min(state.workSubmitted, completed);
-        const bool spatial = candidate.mode == RAYM1PresentSpatial;
-        if (inFlight >= maxInFlightPresents || (spatial && !idle(state))) {
-            ++state.stats.queueBusy;
-            ++state.stats.repeated;
-            traceDisplayOutcome(timing, "metal-queue-busy");
-            return;
-        }
-        if (waitingForProducer && (spatial || inFlight != 0)) {
-            ++state.stats.producerWaitSkipped;
-            ++state.stats.repeated;
-            traceDisplayOutcome(timing, "producer-wait-skipped");
-            return;
-        }
-
-        const Frame frame = candidate;
-        while (state.pending.front().id != frame.id) {
-            dropped.push_back(state.pending.front());
-            state.pending.pop_front();
-        }
-        state.pending.pop_front();
-        state.lastSelected = frame.id;
-        if (!draw(state, frame, update, timing)) {
-            ++state.stats.drawRejected;
-            ++state.stats.repeated;
-            dropped.push_back(frame);
-            traceDisplayOutcome(timing, "draw-rejected");
-        } else if (waitingForProducer) {
-            ++state.stats.submittedWaitingForProducer;
-        }
-        state.stats.dropped += dropped.size();
+        if (outcome) ++state.stats.repeated;
     }
-    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    state.displayTick.notify_all();
+    if (outcome) traceDisplayOutcome(timing, outcome);
+
+    if (slot && !draw(state, frame, *slot, update, timing, waitingForProducer)) {
+        {
+            std::lock_guard lock(state.mutex);
+            slot->encoding = false;
+            if (state.active && frame.generation == state.generation) {
+                ++state.stats.drawRejected;
+                ++state.stats.repeated;
+            }
+            discard(state, frame, dropped);
+        }
+        traceDisplayOutcome(timing, "draw-rejected");
+    }
+    dropSourceFrames(dropped);
 }
 
 } // namespace
@@ -693,8 +896,9 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
 
 void RAYM1PresentSetLayer(CAMetalLayer *layer) {
     Presenter &state = presenter();
-    std::deque<Frame> dropped;
+    std::deque<uint64_t> dropped;
     {
+        std::unique_lock gate(state.submissionGate);
         std::lock_guard lock(state.mutex);
         if (state.hostLayer == layer) return;
         [state.link invalidate];
@@ -707,11 +911,11 @@ void RAYM1PresentSetLayer(CAMetalLayer *layer) {
             std::lock_guard completionLock(state.completion.mutex);
             state.completion.active = false;
         }
-        state.pending.swap(dropped);
+        discardPending(state, dropped);
         state.token = false;
-        state.displayTick.notify_all();
     }
-    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    state.displayTick.notify_all();
+    dropSourceFrames(dropped);
 }
 
 bool RAYM1PresentClaim(id<MTLDevice> device) {
@@ -726,9 +930,9 @@ bool RAYM1PresentClaim(id<MTLDevice> device) {
 
     NSError *error = nil;
     id<MTLRenderPipelineState> pipeline = makePresentationPipeline(device, &error);
-    id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
-    id<MTLSharedEvent> event = [device newSharedEvent];
-    if (!pipeline || !queue || !event) {
+    QueueWork present;
+    QueueWork spatial;
+    if (!pipeline || !prepareQueue(present, device, true, &error) || !prepareQueue(spatial, device, false, &error)) {
         fprintf(stderr, "[M1 Present] Presenter preparation failed: %s\n",
             error.localizedDescription.UTF8String ?: "allocation failed");
         return false;
@@ -741,14 +945,11 @@ bool RAYM1PresentClaim(id<MTLDevice> device) {
         if (state.claimed) return state.device == device;
         layer = state.hostLayer;
         state.device = device;
-        state.queue = queue;
         state.pipeline = pipeline;
-        state.workDone = event;
-        state.workSubmitted = 0;
-        state.lastRelease = nil;
-        state.lastReleaseValue = 0;
-        state.scaler = nil;
-        state.scaledColor = nil;
+        state.present = std::move(present);
+        state.spatial = std::move(spatial);
+        state.scaled = {};
+        state.spatialResources.reset();
         state.spatialExtent = {};
         state.spatialPrepared = false;
         ++state.preparation;
@@ -780,8 +981,7 @@ bool RAYM1PresentCanScale(uint32_t inputWidth, uint32_t inputHeight,
     const Extent extent{inputWidth, inputHeight, outputWidth, outputHeight};
     if (state.spatialExtent == extent) return state.spatialPrepared;
     state.spatialExtent = extent;
-    state.scaler = nil;
-    state.scaledColor = nil;
+    state.spatialResources.reset();
     state.spatialPrepared = false;
     id<MTLDevice> device = state.device;
     const uint64_t preparation = ++state.preparation;
@@ -789,16 +989,20 @@ bool RAYM1PresentCanScale(uint32_t inputWidth, uint32_t inputHeight,
     return false;
 }
 
-bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_t readyValue,
+bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLResidencySet> residency, id<MTLSharedEvent> ready, uint64_t readyValue,
     id<MTLSharedEvent> release, uint64_t releaseValue, uint64_t frameID, uint64_t generation,
     uint32_t outputWidth, uint32_t outputHeight, uint32_t mode) {
-    if (!color || !ready || !readyValue || !release || !releaseValue || !frameID || !outputWidth || !outputHeight ||
+    if (!color || !residency || !ready || !readyValue || !release || !releaseValue || !frameID || !outputWidth || !outputHeight ||
             !(color.usage & MTLTextureUsageShaderRead) || color.sampleCount != 1 || color.storageMode == MTLStorageModeMemoryless ||
             mode < RAYM1PresentCopy || mode > RAYM1PresentSpatial) {
         return false;
     }
     Presenter &state = presenter();
-    uint64_t dropped = 0;
+    std::deque<uint64_t> dropped;
+    std::shared_ptr<SpatialResources> resources;
+    const Extent extent{(uint32_t)color.width, (uint32_t)color.height, outputWidth, outputHeight};
+    Frame frame{color, residency, ready, release, readyValue, releaseValue, frameID, generation, extent, mode, 0.0, -1, {}};
+    int index = -1;
     {
         std::lock_guard lock(state.mutex);
         if (!state.active || state.failed || !state.claimed || state.device != color.device ||
@@ -806,17 +1010,46 @@ bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_
                 (!state.pending.empty() && frameID <= state.pending.back().id)) {
             return false;
         }
-        if (state.pending.size() == maxPendingFrames) {
-            dropped = state.pending.front().id;
-            state.pending.pop_front();
-            ++state.stats.dropped;
+        frame.publishedAt = state.traceArmed ? CACurrentMediaTime() : 0.0;
+        if (frame.mode == RAYM1PresentSpatial) {
+            resources = state.spatialExtent == extent ? state.spatialResources : nullptr;
+            if (!resources || color.pixelFormat != spatialFormat ||
+                (color.usage & resources->inputUsage) != resources->inputUsage) {
+                frame.mode = RAYM1PresentBilinear;
+                resources.reset();
+                if (!state.stats.loggedSpatialFallback) {
+                    state.stats.loggedSpatialFallback = true;
+                    fprintf(stderr, "[M1 Present] Spatial scaler unavailable, drawing bilinear (format=%lu usage=%lu)\n",
+                        (unsigned long)color.pixelFormat, (unsigned long)color.usage);
+                }
+            }
         }
-        const Extent extent{(uint32_t)color.width, (uint32_t)color.height, outputWidth, outputHeight};
-        const double published = state.traceArmed ? CACurrentMediaTime() : 0.0;
-        state.pending.push_back({color, ready, release, readyValue, releaseValue, frameID, generation, extent, mode, published});
+        if (resources) {
+            if (!state.spatialEncoding) {
+                const uint64_t spatialDone = state.spatial.done.signaledValue;
+                const uint64_t presentDone = state.present.done.signaledValue;
+                for (size_t i = 0; i < workSlotCount; ++i) {
+                    WorkSlot &work = state.spatial.slots[i];
+                    const SpatialSlot &slot = state.scaled[i];
+                    if (!slot.pending && work.doneValue <= spatialDone && slot.presentValue <= presentDone) {
+                        index = static_cast<int>(i);
+                        work.encoding = true;
+                        state.spatialEncoding = true;
+                        break;
+                    }
+                }
+            }
+            if (index < 0) {
+                ++state.stats.spatialSlotsBusy;
+                ++state.stats.dropped;
+                return false;
+            }
+        } else {
+            enqueueFrame(state, std::move(frame), dropped);
+        }
     }
-    if (dropped) RAYM1PresentDropFrame(dropped);
-    return true;
+    dropSourceFrames(dropped);
+    return index < 0 || enqueueSpatial(state, std::move(frame), index, resources);
 }
 
 bool RAYM1PresentAcquire(bool pace) {
@@ -849,8 +1082,9 @@ bool RAYM1PresentAcquire(bool pace) {
 
 void RAYM1PresentSetActive(bool active, uint64_t generation) {
     Presenter &state = presenter();
-    std::deque<Frame> dropped;
+    std::deque<uint64_t> dropped;
     {
+        std::unique_lock gate(state.submissionGate);
         std::lock_guard lock(state.mutex);
         if (state.active == active && state.generation == generation) return;
         if (active && generation != state.generation) {
@@ -868,10 +1102,10 @@ void RAYM1PresentSetActive(bool active, uint64_t generation) {
         state.generation = generation;
         hitchTraceScene.store(active && state.traceArmed ? generation : 0, std::memory_order_relaxed);
         state.token = false;
-        state.pending.swap(dropped);
-        state.displayTick.notify_all();
+        discardPending(state, dropped);
     }
-    for (const Frame &frame : dropped) RAYM1PresentDropFrame(frame.id);
+    state.displayTick.notify_all();
+    dropSourceFrames(dropped);
     updatePaused();
 }
 
@@ -879,9 +1113,14 @@ void RAYM1PresentSetBenchmark(bool active) {
     Presenter &state = presenter();
     {
         std::lock_guard lock(state.completion.mutex);
+        // Zero denotes an inactive window. A new epoch excludes callbacks already in flight.
+        static uint64_t nextBenchmarkEpoch = 0;
+        state.benchmarkEpoch.store(active ? ++nextBenchmarkEpoch : 0, std::memory_order_relaxed);
         state.completion.benchmark = active;
         state.completion.stats.displayCount = 0;
-        state.completion.stats.gpuCount = 0;
+        state.completion.stats.gpu = {};
+        state.completion.stats.spatial = {};
+        state.completion.stats.present = {};
     }
     if (!active) return;
     std::lock_guard lock(state.mutex);
