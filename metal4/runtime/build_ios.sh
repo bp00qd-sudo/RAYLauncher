@@ -168,7 +168,7 @@ build_vulkan_shim() {
         -c "$native/vulkan-shim.c" -o "$tmp/vulkan-shim.o"
     local shader
     for shader in m0b-enhancement m0b-temporal-depth m1-present; do
-        xcrun --sdk iphoneos metal -std=metal4.1 -O2 -fno-fast-math -mios-version-min="$min_ios" \
+        xcrun --sdk iphoneos metal -std=metal4.1 -Wall -Wextra -Werror -O2 -fno-fast-math -mios-version-min="$min_ios" \
             -c "$native/$shader.metal" -o "$tmp/$shader.air"
     done
     xcrun --sdk iphoneos metallib "$tmp/m0b-enhancement.air" "$tmp/m0b-temporal-depth.air" \

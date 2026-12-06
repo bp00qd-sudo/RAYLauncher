@@ -46,13 +46,21 @@ NATIVE_SYMBOLS = {
         "vkCreateInstance", "vkDestroyInstance", "vkCreateDevice", "vkDestroyDevice",
         "vkQueueWaitIdle", "vkDeviceWaitIdle", "RAYVulkanInitialize", "RAYVulkanSetActive", "RAYVulkanEnterBackground",
         "RAYVulkanWillResignActive", "RAYVulkanConfigureM0b", "RAYVulkanM0bBegin", "RAYVulkanM0bAbort",
-        "RAYVulkanM0bMarkHandoff", "RAYVulkanM0bSetEnhancement",
+        "RAYVulkanM0bMarkHandoff", "RAYVulkanM0bSetEnhancement", "RAYVulkanM0bRecording",
+        "RAYVulkanM1SetHost", "RAYVulkanConfigureM1", "RAYVulkanM1Create", "RAYVulkanM1Configure",
+        "RAYVulkanM1Acquire", "RAYVulkanM1CanScale", "RAYVulkanM1Begin", "RAYVulkanM1Abort",
+        "RAYVulkanM1SetBenchmark", "RAYVulkanM1SetHitchTrace", "RAYVulkanM1Close",
         "Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive", "Java_net_kdt_pojavlaunch_SceneGate_awaitForeground",
     ),
     "libamethyst_metal4.dylib": (
         "Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor", "Java_dev_amethyst_metal4_M0bFrame_nativeOpen",
         "Java_dev_amethyst_metal4_M0bFrame_nativeBegin", "Java_dev_amethyst_metal4_M0bFrame_nativeAbort",
         "Java_dev_amethyst_metal4_M0bFrame_nativeMarkHandoff", "Java_dev_amethyst_metal4_M0bFrame_nativeSetEnhancement",
+        "Java_dev_amethyst_metal4_M1Native_nativeOpen", "Java_dev_amethyst_metal4_M1Native_nativeCreate",
+        "Java_dev_amethyst_metal4_M1Native_nativeConfigure", "Java_dev_amethyst_metal4_M1Native_nativeIsSuboptimal",
+        "Java_dev_amethyst_metal4_M1Native_nativeAcquire", "Java_dev_amethyst_metal4_M1Native_nativeCanScale",
+        "Java_dev_amethyst_metal4_M1Native_nativeBegin", "Java_dev_amethyst_metal4_M1Native_nativeAbort",
+        "Java_dev_amethyst_metal4_M1Native_nativeSetBenchmark", "Java_dev_amethyst_metal4_M1Native_nativeClose",
     ),
 }
 
