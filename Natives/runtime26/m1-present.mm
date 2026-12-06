@@ -25,8 +25,12 @@ constexpr size_t sampleCount = 120;
 constexpr size_t maxPendingFrames = 2;
 constexpr uint64_t maxInFlightPresents = 2;
 constexpr auto acquireBudget = std::chrono::milliseconds(17);
+constexpr double hitchInterval = 0.025;
+constexpr double presentationTolerance = 0.008;
+constexpr size_t hitchTraceLimit = 192;
 constexpr MTLPixelFormat drawableFormat = MTLPixelFormatBGRA8Unorm;
 constexpr MTLPixelFormat spatialFormat = MTLPixelFormatRGBA8Unorm;
+std::atomic<uint64_t> hitchTraceScene{0};
 
 struct Extent {
     uint32_t inputWidth = 0;
@@ -50,6 +54,34 @@ struct Frame {
     uint64_t generation;
     Extent extent;
     uint32_t mode;
+    double publishedAt;
+};
+
+struct DisplayTiming {
+    uint64_t scene = 0;
+    uint64_t sequence = 0;
+    double arrival = 0.0;
+    double deadline = 0.0;
+    double target = 0.0;
+    double targetGap = 0.0;
+};
+
+struct FrameTiming {
+    DisplayTiming display;
+    uint64_t frame = 0;
+    double published = 0.0;
+    double prepared = 0.0;
+    bool producerReady = false;
+};
+
+struct FrameFeedback {
+    uint64_t sequence = 0;
+    double gpuStart = 0.0;
+    double gpuEnd = 0.0;
+    double presented = 0.0;
+    double interval = 0.0;
+    bool gotGPU = false;
+    bool gotPresent = false;
 };
 
 struct Statistics {
@@ -104,6 +136,8 @@ struct Presenter {
     bool failed = false;
     bool token = false;
     bool benchmark = false;
+    bool traceHitches = false;
+    bool traceArmed = false;
 };
 
 Presenter &presenter() {
@@ -129,6 +163,84 @@ bool idle(const Presenter &state) {
 dispatch_queue_t presentationCallbacks() {
     static dispatch_queue_t queue = dispatch_queue_create("dev.raylauncher.m1.presented", DISPATCH_QUEUE_SERIAL);
     return queue;
+}
+
+// These counters and feedback records are used only on presentationCallbacks().
+size_t hitchTraceLines = 0;
+std::array<FrameFeedback, sampleCount> hitchFeedback;
+uint64_t lastTraceScene = 0;
+double lastTracePresent = 0.0;
+
+bool reserveTraceLine() {
+    if (hitchTraceLines >= hitchTraceLimit) return false;
+    ++hitchTraceLines;
+    return true;
+}
+
+void traceDisplayOutcome(DisplayTiming timing, const char *outcome) {
+    if (!timing.scene) return;
+    dispatch_async(presentationCallbacks(), ^{
+        if (!reserveTraceLine()) return;
+        fprintf(stderr, "[M1 Hitch] display=%s scene=%llu callback=%llu arrival=%.6f deadline=%.6f "
+            "target=%.6f targetGapMs=%.3f\n", outcome, (unsigned long long)timing.scene,
+            (unsigned long long)timing.sequence, timing.arrival, timing.deadline, timing.target,
+            timing.targetGap * 1000.0);
+    });
+}
+
+DisplayTiming displayTiming(CAMetalDisplayLinkUpdate *update) {
+    // The display link calls its delegate on the UIKit main run loop.
+    static uint64_t sequence = 0;
+    static uint64_t previousScene = 0;
+    static double previousTarget = 0.0;
+    const uint64_t scene = hitchTraceScene.load(std::memory_order_relaxed);
+    if (!scene) return {};
+    const double target = update.targetPresentationTimestamp;
+    const double gap = previousScene == scene && previousTarget > 0.0 ? target - previousTarget : 0.0;
+    previousScene = scene;
+    previousTarget = target;
+    return {scene, ++sequence, CACurrentMediaTime(), update.targetTimestamp, target, gap};
+}
+
+FrameFeedback &frameFeedback(const FrameTiming &timing) {
+    FrameFeedback &feedback = hitchFeedback[timing.display.sequence % hitchFeedback.size()];
+    if (feedback.sequence != timing.display.sequence) {
+        feedback = {};
+        feedback.sequence = timing.display.sequence;
+    }
+    return feedback;
+}
+
+void traceFrame(const FrameTiming &timing, const FrameFeedback &feedback) {
+    if (!feedback.gotGPU || !feedback.gotPresent) return;
+    const DisplayTiming &display = timing.display;
+    const double late = feedback.presented > 0.0 && display.target > 0.0 ? feedback.presented - display.target : 0.0;
+    if (feedback.presented > 0.0 && late < presentationTolerance &&
+            feedback.interval < hitchInterval && display.targetGap < hitchInterval) return;
+    if (!reserveTraceLine()) return;
+    fprintf(stderr, "[M1 Hitch] presented scene=%llu callback=%llu frame=%llu arrival=%.6f deadline=%.6f target=%.6f "
+        "targetGapMs=%.3f published=%.6f prepared=%.6f producerReadyAtPrepare=%s gpuStart=%.6f gpuEnd=%.6f "
+        "actual=%.6f intervalMs=%.3f lateMs=%.3f\n",
+        (unsigned long long)display.scene, (unsigned long long)display.sequence, (unsigned long long)timing.frame,
+        display.arrival, display.deadline, display.target, display.targetGap * 1000.0, timing.published,
+        timing.prepared, timing.producerReady ? "yes" : "no", feedback.gpuStart, feedback.gpuEnd,
+        feedback.presented, feedback.interval * 1000.0, late * 1000.0);
+}
+
+void tracePresented(const FrameTiming &timing, double presented) {
+    if (timing.display.scene != hitchTraceScene.load(std::memory_order_relaxed)) return;
+    FrameFeedback &feedback = frameFeedback(timing);
+    if (lastTraceScene != timing.display.scene) {
+        lastTraceScene = timing.display.scene;
+        lastTracePresent = 0.0;
+    }
+    feedback.gotPresent = true;
+    feedback.presented = std::isfinite(presented) ? presented : 0.0;
+    if (feedback.presented > lastTracePresent) {
+        if (lastTracePresent > 0.0) feedback.interval = feedback.presented - lastTracePresent;
+        lastTracePresent = feedback.presented;
+    }
+    traceFrame(timing, feedback);
 }
 
 void updatePausedOnMain() {
@@ -275,7 +387,7 @@ void recordPresented(uint64_t frameID, uint64_t generation, double timestamp, do
         fprintf(stderr, "[M1 Present] Drawable presented frame=%llu time=%.6f target=%.6f\n",
             (unsigned long long)frameID, timestamp, expected);
     }
-    if (expected > 0.0 && timestamp - expected > 0.008) ++stats.deadlineMisses;
+    if (expected > 0.0 && timestamp - expected > presentationTolerance) ++stats.deadlineMisses;
     if (state.benchmark && stats.lastPresented > 0.0 && timestamp > stats.lastPresented) {
         stats.displayMs[stats.displayCount++] = (timestamp - stats.lastPresented) * 1000.0;
         if (stats.displayCount == sampleCount) {
@@ -319,7 +431,7 @@ void recordGPU(uint64_t generation, uint32_t mode, double gpuMs, NSError *error)
     }
 }
 
-bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update) {
+bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update, const DisplayTiming &display) {
     id<CAMetalDrawable> drawable = update.drawable;
     id<MTLTexture> destination = drawable.texture;
     if (!destination || destination.pixelFormat != drawableFormat) return false;
@@ -404,6 +516,7 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
         ++state.stats.deadlineMisses;
         ++state.stats.encodeLate;
+        traceDisplayOutcome(display, "encode-late");
         return false;
     }
 
@@ -413,18 +526,30 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
     const uint64_t frameID = frame.id;
     const uint64_t generation = frame.generation;
     const double targetPresentation = update.targetPresentationTimestamp;
+    const FrameTiming timing{display, frameID, frame.publishedAt, display.scene ? CACurrentMediaTime() : 0.0,
+        display.scene && frame.ready.signaledValue >= frame.readyValue};
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         NSError *completionError = feedback.error;
-        const double elapsed = (feedback.GPUEndTime - feedback.GPUStartTime) * 1000.0;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        const double gpuStart = feedback.GPUStartTime;
+        const double gpuEnd = feedback.GPUEndTime;
+        dispatch_queue_t callbacks = timing.display.scene ? presentationCallbacks() : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+        dispatch_async(callbacks, ^{
             (void)retained.count;
-            recordGPU(generation, mode, elapsed, completionError);
+            if (timing.display.scene && timing.display.scene == hitchTraceScene.load(std::memory_order_relaxed)) {
+                FrameFeedback &sample = frameFeedback(timing);
+                sample.gotGPU = true;
+                sample.gpuStart = gpuStart;
+                sample.gpuEnd = gpuEnd;
+                traceFrame(timing, sample);
+            }
+            recordGPU(generation, mode, (gpuEnd - gpuStart) * 1000.0, completionError);
         });
     }];
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
         const double time = presented.presentedTime;
         dispatch_async(presentationCallbacks(), ^{
+            if (timing.display.scene) tracePresented(timing, time);
             recordPresented(frameID, generation, time, targetPresentation);
         });
     }];
@@ -451,11 +576,13 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
 
 void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
     Presenter &state = presenter();
+    const DisplayTiming timing = displayTiming(update);
     std::deque<Frame> dropped;
     {
         std::unique_lock lock(state.mutex, std::try_to_lock);
         if (!lock.owns_lock()) {
             state.lockMisses.fetch_add(1, std::memory_order_relaxed);
+            traceDisplayOutcome(timing, "lock-miss");
             return;
         }
         if (link != state.link || !state.active || state.failed) return;
@@ -464,11 +591,13 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
         if (!update.drawable) {
             ++state.stats.noDrawable;
             ++state.stats.repeated;
+            traceDisplayOutcome(timing, "no-drawable");
             return;
         }
         if (state.pending.empty()) {
             ++state.stats.noFrame;
             ++state.stats.repeated;
+            traceDisplayOutcome(timing, "no-vulkan-frame");
             return;
         }
 
@@ -485,11 +614,13 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
         if (inFlight >= maxInFlightPresents || (spatial && !idle(state))) {
             ++state.stats.queueBusy;
             ++state.stats.repeated;
+            traceDisplayOutcome(timing, "metal-queue-busy");
             return;
         }
         if (waitingForProducer && (spatial || inFlight != 0)) {
             ++state.stats.producerWaitSkipped;
             ++state.stats.repeated;
+            traceDisplayOutcome(timing, "producer-wait-skipped");
             return;
         }
 
@@ -500,10 +631,11 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
         }
         state.pending.pop_front();
         state.lastSelected = frame.id;
-        if (!draw(state, frame, update)) {
+        if (!draw(state, frame, update, timing)) {
             ++state.stats.drawRejected;
             ++state.stats.repeated;
             dropped.push_back(frame);
+            traceDisplayOutcome(timing, "draw-rejected");
         } else if (waitingForProducer) {
             ++state.stats.submittedWaitingForProducer;
         }
@@ -637,7 +769,8 @@ bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_
             ++state.stats.dropped;
         }
         const Extent extent{(uint32_t)color.width, (uint32_t)color.height, outputWidth, outputHeight};
-        state.pending.push_back({color, ready, release, readyValue, releaseValue, frameID, generation, extent, mode});
+        const double published = state.traceArmed ? CACurrentMediaTime() : 0.0;
+        state.pending.push_back({color, ready, release, readyValue, releaseValue, frameID, generation, extent, mode, published});
     }
     if (dropped) RAYM1PresentDropFrame(dropped);
     return true;
@@ -646,6 +779,8 @@ bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLSharedEvent> ready, uint64_
 bool RAYM1PresentAcquire(bool pace) {
     if (!pace || NSThread.isMainThread) return false;
     Presenter &state = presenter();
+    const uint64_t traceScene = hitchTraceScene.load(std::memory_order_relaxed);
+    const double started = traceScene ? CACurrentMediaTime() : 0.0;
     std::unique_lock lock(state.mutex);
     const uint64_t generation = state.generation;
     const auto interrupted = [&] {
@@ -654,6 +789,14 @@ bool RAYM1PresentAcquire(bool pace) {
     if (interrupted()) return false;
     if (!state.displayTick.wait_for(lock, acquireBudget, [&] { return state.token || interrupted(); })) {
         ++state.stats.acquireTimeouts;
+        if (traceScene == generation && started > 0.0) {
+            const double ended = CACurrentMediaTime();
+            dispatch_async(presentationCallbacks(), ^{
+                if (!reserveTraceLine()) return;
+                fprintf(stderr, "[M1 Hitch] pacing-timeout scene=%llu started=%.6f ended=%.6f waitMs=%.3f\n",
+                    (unsigned long long)generation, started, ended, (ended - started) * 1000.0);
+            });
+        }
         return false;
     }
     if (interrupted()) return false;
@@ -674,6 +817,7 @@ void RAYM1PresentSetActive(bool active, uint64_t generation) {
         }
         state.active = active;
         state.generation = generation;
+        hitchTraceScene.store(active && state.traceArmed ? generation : 0, std::memory_order_relaxed);
         state.token = false;
         state.pending.swap(dropped);
         state.displayTick.notify_all();
@@ -688,6 +832,30 @@ void RAYM1PresentSetBenchmark(bool active) {
     state.benchmark = active;
     state.stats.displayCount = 0;
     state.stats.gpuCount = 0;
+    if (active && state.traceHitches && !state.traceArmed) {
+        state.traceArmed = true;
+        const double host = CACurrentMediaTime();
+        const double epochMs = NSDate.date.timeIntervalSince1970 * 1000.0;
+        dispatch_async(presentationCallbacks(), ^{
+            fprintf(stderr, "[M1 Hitch] clock host=%.6f epoch-ms=%.3f\n", host, epochMs);
+        });
+        hitchTraceScene.store(state.active ? state.generation : 0, std::memory_order_relaxed);
+    }
+}
+
+void RAYM1PresentSetHitchTrace(bool enabled) {
+    Presenter &state = presenter();
+    std::lock_guard lock(state.mutex);
+    state.traceHitches = enabled;
+    state.traceArmed = false;
+    hitchTraceScene.store(0, std::memory_order_relaxed);
+    if (enabled) {
+        dispatch_async(presentationCallbacks(), ^{
+            hitchTraceLines = 0;
+            lastTraceScene = 0;
+            lastTracePresent = 0.0;
+        });
+    }
 }
 
 bool RAYM1PresentDrainComplete(void) {

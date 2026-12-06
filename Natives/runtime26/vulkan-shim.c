@@ -14,6 +14,7 @@
 #include "m0b-frame.h"
 #include "m0b-lifecycle.h"
 #include "m1-frame.h"
+#include "m1-present.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -76,6 +77,10 @@ EXPORT void RAYVulkanConfigureM1(const char *value) {
     if (strcmp(value, "bilinear") == 0) mode = 2;
     if (strcmp(value, "spatial") == 0) mode = 3;
     atomic_store(&m1Mode, mode);
+}
+
+EXPORT void RAYVulkanM1SetHitchTrace(bool enabled) {
+    RAYM1PresentSetHitchTrace(enabled);
 }
 
 void RAYVulkanM1RequireRestart(void) {

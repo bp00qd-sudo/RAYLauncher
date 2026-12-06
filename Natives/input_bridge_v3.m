@@ -38,6 +38,7 @@ static void (*vulkanWillResignActive)(void);
 static void (*vulkanEnterBackground)(void);
 static void (*vulkanConfigureM0b)(const char *, bool);
 static void (*vulkanConfigureM1)(const char *);
+static void (*vulkanSetM1HitchTrace)(bool);
 static NSString *const m1SafeStartKey = @"ray.m1.safeStart";
 
 static void RAYM1Restart(void) {
@@ -107,6 +108,7 @@ BOOL RAYSDLPrepare(UIView *view, NSString *libraryPath, NSString **error) {
     vulkanEnterBackground = enterBackground;
     vulkanConfigureM0b = dlsym(shim, "RAYVulkanConfigureM0b");
     vulkanConfigureM1 = dlsym(shim, "RAYVulkanConfigureM1");
+    vulkanSetM1HitchTrace = dlsym(shim, "RAYVulkanM1SetHitchTrace");
     void (*setMetalHost)(void *, void (*)(void)) = dlsym(shim, "RAYVulkanM1SetHost");
     if (setMetalHost) setMetalHost((__bridge void *)view.layer, RAYM1Restart);
     if (!vulkanSetActive(view.window.windowScene.activationState == UISceneActivationStateForegroundActive)) {
@@ -148,6 +150,10 @@ NSString *RAYMinecraft26ConfigureM1(NSString *mode) {
     }
     vulkanConfigureM1(mode.UTF8String);
     return mode;
+}
+
+void RAYMinecraft26SetM1HitchTrace(BOOL enabled) {
+    if (vulkanSetM1HitchTrace) vulkanSetM1HitchTrace(enabled);
 }
 
 void RAYMinecraft26EnterBackground(void) {

@@ -34,6 +34,7 @@ bool RAYM1PresentCanScale(uint32_t inputWidth, uint32_t inputHeight,
 bool RAYM1PresentAcquire(bool pace);
 void RAYM1PresentSetActive(bool active, uint64_t generation);
 void RAYM1PresentSetBenchmark(bool active);
+void RAYM1PresentSetHitchTrace(bool enabled);
 bool RAYM1PresentDrainComplete(void);
 
 // Unscheduled frames are retired by the bridge after their Vulkan work finishes.

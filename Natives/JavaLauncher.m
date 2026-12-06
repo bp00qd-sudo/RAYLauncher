@@ -119,6 +119,37 @@ static void appendCustomJvmFlags(NSMutableArray<NSString *> *arguments) {
     }
 }
 
+static const char *thermalStateName(NSProcessInfoThermalState state) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal: return "nominal";
+        case NSProcessInfoThermalStateFair: return "fair";
+        case NSProcessInfoThermalStateSerious: return "serious";
+        case NSProcessInfoThermalStateCritical: return "critical";
+    }
+    return "unknown";
+}
+
+static id observeThermalState(void) {
+    NSProcessInfo *processInfo = NSProcessInfo.processInfo;
+    NSObject *lock = [NSObject new];
+    __block NSInteger previousState = -1;
+    void (^recordState)(void) = ^{
+        @synchronized (lock) {
+            NSProcessInfoThermalState state = processInfo.thermalState;
+            if (state == previousState) return;
+            previousState = state;
+            long long epochMilliseconds = (long long)(NSDate.date.timeIntervalSince1970 * 1000.0);
+            fprintf(stderr, "[M1 Hitch] thermal epoch-ms=%lld state=%s\n", epochMilliseconds, thermalStateName(state));
+        }
+    };
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+        object:nil queue:nil usingBlock:^(NSNotification *notification) {
+            recordState();
+        }];
+    recordState();
+    return observer;
+}
+
 static int launchJVMInternal(NSString *username, id launchTarget, int width, int height, int minVersion) {
     NSLog(@"[JavaLauncher] Beginning JVM launch");
 
@@ -447,10 +478,13 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
     }
 
     appendCustomJvmFlags(arguments);
+    BOOL traceM1Hitches = NO;
     if (minecraft26) {
         NSString *m0bArgument = @"-Dray.m0b=";
         NSString *m1Argument = @"-Dray.m1.present=";
         NSString *reuseArgument = @"-Dray.m0b.verifyReuse=";
+        NSString *traceProperty = @"-Dray.m1.traceHitches";
+        NSString *traceArgument = @"-Dray.m1.traceHitches=";
         NSString *m0bMode = @"off";
         NSString *m1Mode = @"off";
         BOOL verifyReuse = NO;
@@ -460,11 +494,20 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
             if ([argument hasPrefix:reuseArgument]) {
                 verifyReuse = [[argument substringFromIndex:reuseArgument.length] isEqualToString:@"true"];
             }
+            if ([argument isEqualToString:traceProperty]) {
+                traceM1Hitches = NO;
+            } else if ([argument hasPrefix:traceArgument]) {
+                NSString *value = [argument substringFromIndex:traceArgument.length];
+                traceM1Hitches = [value caseInsensitiveCompare:@"true"] == NSOrderedSame;
+            }
         }
         RAYMinecraft26ConfigureM0b(m0bMode, verifyReuse);
         NSString *actualM1Mode = RAYMinecraft26ConfigureM1(m1Mode);
         if (![actualM1Mode isEqualToString:m1Mode]) {
             [arguments addObject:[m1Argument stringByAppendingString:actualM1Mode]];
+        }
+        if (traceM1Hitches) {
+            [arguments addObject:@"-Xlog:gc=info,safepoint=info:stderr:time,uptime,tags"];
         }
         [arguments addObject:@"--enable-native-access=ALL-UNNAMED"];
         [arguments addObject:@"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"];
@@ -589,7 +632,13 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
     // Free split VC
     tmpRootVC = nil;
 
-    return pJLI_Launch(margc, margv,
+    id thermalObserver = nil;
+    if (traceM1Hitches) {
+        RAYMinecraft26SetM1HitchTrace(YES);
+        thermalObserver = observeThermalState();
+    }
+
+    int status = pJLI_Launch(margc, margv,
                    0, NULL, // sizeof(const_jargs) / sizeof(char *), const_jargs,
                    0, NULL, // sizeof(const_appclasspath) / sizeof(char *), const_appclasspath,
                    // These values are ignored in Java 17, so keep it anyways
@@ -599,6 +648,11 @@ static int launchJVMInternal(NSString *username, id launchTarget, int width, int
                    "java", "openjdk",
                    /* (const_jargs != NULL) ? JNI_TRUE : */ JNI_FALSE,
                    JNI_TRUE, JNI_FALSE, JNI_TRUE);
+    if (traceM1Hitches) {
+        [NSNotificationCenter.defaultCenter removeObserver:thermalObserver];
+        RAYMinecraft26SetM1HitchTrace(NO);
+    }
+    return status;
 }
 
 int launchJVM(NSString *username, id launchTarget, int width, int height, int minVersion) {

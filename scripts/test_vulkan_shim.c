@@ -62,6 +62,7 @@ bool RAYM1FrameCanScale(uint32_t width, uint32_t height, uint32_t outputWidth, u
 }
 bool RAYM1FrameAcquire(bool pace) { (void)pace; return false; }
 void RAYM1FrameSetBenchmark(bool active) { (void)active; }
+void RAYM1PresentSetHitchTrace(bool enabled) { (void)enabled; }
 bool RAYM1FrameBegin(uint32_t width, uint32_t height, uint32_t mode, uint64_t generation, uint64_t values[5]) {
     (void)width; (void)height; (void)mode; (void)generation; (void)values; return false;
 }

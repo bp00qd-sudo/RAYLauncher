@@ -238,7 +238,7 @@ verify_library libRAYVulkan.dylib vkGetInstanceProcAddr vkGetDeviceProcAddr \
     RAYVulkanWillResignActive RAYVulkanConfigureM0b RAYVulkanM0bBegin RAYVulkanM0bAbort RAYVulkanM0bMarkHandoff RAYVulkanM0bSetEnhancement \
     RAYVulkanM0bRecording \
     RAYVulkanM1SetHost RAYVulkanConfigureM1 RAYVulkanM1Create RAYVulkanM1Configure RAYVulkanM1Acquire \
-    RAYVulkanM1CanScale RAYVulkanM1Begin RAYVulkanM1Abort RAYVulkanM1SetBenchmark RAYVulkanM1Close \
+    RAYVulkanM1CanScale RAYVulkanM1Begin RAYVulkanM1Abort RAYVulkanM1SetBenchmark RAYVulkanM1SetHitchTrace RAYVulkanM1Close \
     Java_net_kdt_pojavlaunch_SceneGate_isSceneInactive Java_net_kdt_pojavlaunch_SceneGate_awaitForeground
 verify_library libSDL3.dylib SDL_Vulkan_CreateSurface SDL_GetWindowProperties RAYSDL_AttachView
 verify_library libshaderc.dylib shaderc_compile_into_spv shaderc_compile_options_set_include_callbacks
