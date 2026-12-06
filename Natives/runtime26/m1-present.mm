@@ -86,9 +86,7 @@ struct FrameFeedback {
 
 struct Statistics {
     uint64_t submitted = 0;
-    uint64_t presented = 0;
     uint64_t repeated = 0;
-    uint64_t deadlineMisses = 0;
     uint64_t dropped = 0;
     uint64_t acquireTimeouts = 0;
     uint64_t queueBusy = 0;
@@ -98,14 +96,27 @@ struct Statistics {
     uint64_t submittedWaitingForProducer = 0;
     uint64_t drawRejected = 0;
     uint64_t encodeLate = 0;
+    uint32_t lastDrawMode = 0;
+    bool loggedSpatialFallback = false;
+};
+
+struct CompletionStatistics {
+    uint64_t presented = 0;
+    uint64_t deadlineMisses = 0;
     double lastPresented = 0;
     std::array<double, sampleCount> displayMs{};
     std::array<double, sampleCount> gpuMs{};
     size_t displayCount = 0;
     size_t gpuCount = 0;
     uint32_t gpuMode = 0;
-    uint32_t lastDrawMode = 0;
-    bool loggedSpatialFallback = false;
+};
+
+struct CompletionState {
+    std::mutex mutex;
+    CompletionStatistics stats;
+    uint64_t generation = 0;
+    bool active = false;
+    bool benchmark = false;
 };
 
 struct Presenter {
@@ -128,6 +139,7 @@ struct Presenter {
     bool spatialPrepared = false;
     std::deque<Frame> pending;
     Statistics stats;
+    CompletionState completion;
     std::atomic<uint64_t> lockMisses{0};
     uint64_t generation = 0;
     uint64_t lastSelected = 0;
@@ -135,7 +147,6 @@ struct Presenter {
     bool claimed = false;
     bool failed = false;
     bool token = false;
-    bool benchmark = false;
     bool traceHitches = false;
     bool traceArmed = false;
 };
@@ -355,11 +366,13 @@ void prepareSpatial(id<MTLDevice> device, Extent extent, uint64_t preparation) {
     }
 
     Presenter &state = presenter();
-    std::lock_guard lock(state.mutex);
-    if (state.device != device || state.preparation != preparation) return;
-    state.scaler = texture ? scaler : nil;
-    state.scaledColor = texture;
-    state.spatialPrepared = true;
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.device != device || state.preparation != preparation) return;
+        state.scaler = texture ? scaler : nil;
+        state.scaledColor = texture;
+        state.spatialPrepared = true;
+    }
     fprintf(stderr, "[M1 Present] MetalFX spatial %s input=%ux%u output=%ux%u viewport=%ux%u\n",
         texture ? "ready" : "unavailable, using Metal bilinear", extent.inputWidth, extent.inputHeight,
         texture ? scalerExtent.outputWidth : 0, texture ? scalerExtent.outputHeight : 0,
@@ -374,39 +387,61 @@ double p95(std::array<double, sampleCount> &samples) {
 
 void recordPresented(uint64_t frameID, uint64_t generation, double timestamp, double expected) {
     Presenter &state = presenter();
-    std::lock_guard lock(state.mutex);
-    if (generation != state.generation || !state.active) return;
+    bool first = false;
+    bool report = false;
+    uint64_t presented = 0;
+    uint64_t deadlineMisses = 0;
+    std::array<double, sampleCount> samples;
+    {
+        // Completion callbacks accumulate samples independently of the display and render threads.
+        std::lock_guard lock(state.completion.mutex);
+        if (generation != state.completion.generation || !state.completion.active) return;
 
-    Statistics &stats = state.stats;
-    if (!std::isfinite(timestamp) || timestamp <= 0.0) {
-        ++stats.deadlineMisses;
-        return;
+        CompletionStatistics &stats = state.completion.stats;
+        if (!std::isfinite(timestamp) || timestamp <= 0.0) {
+            ++stats.deadlineMisses;
+            return;
+        }
+        first = ++stats.presented == 1;
+        if (expected > 0.0 && timestamp - expected > presentationTolerance) ++stats.deadlineMisses;
+        if (state.completion.benchmark && stats.lastPresented > 0.0 && timestamp > stats.lastPresented) {
+            stats.displayMs[stats.displayCount++] = (timestamp - stats.lastPresented) * 1000.0;
+            if (stats.displayCount == sampleCount) {
+                samples = stats.displayMs;
+                presented = stats.presented;
+                deadlineMisses = stats.deadlineMisses;
+                stats.displayCount = 0;
+                report = true;
+            }
+        }
+        stats.lastPresented = std::max(stats.lastPresented, timestamp);
     }
-    ++stats.presented;
-    if (stats.presented == 1) {
+    if (first) {
         fprintf(stderr, "[M1 Present] Drawable presented frame=%llu time=%.6f target=%.6f\n",
             (unsigned long long)frameID, timestamp, expected);
     }
-    if (expected > 0.0 && timestamp - expected > presentationTolerance) ++stats.deadlineMisses;
-    if (state.benchmark && stats.lastPresented > 0.0 && timestamp > stats.lastPresented) {
-        stats.displayMs[stats.displayCount++] = (timestamp - stats.lastPresented) * 1000.0;
-        if (stats.displayCount == sampleCount) {
-            fprintf(stderr, "[M1 Present] Display interval P95=%.3f ms n=%zu submitted=%llu presented=%llu "
-                "repeated=%llu deadline-miss=%llu dropped=%llu acquire-timeout=%llu\n",
-                p95(stats.displayMs), sampleCount, (unsigned long long)stats.submitted,
-                (unsigned long long)stats.presented, (unsigned long long)stats.repeated,
-                (unsigned long long)stats.deadlineMisses, (unsigned long long)stats.dropped,
-                (unsigned long long)stats.acquireTimeouts);
-            fprintf(stderr, "[M1 Present] Scene totals queue-busy=%llu no-drawable=%llu no-frame=%llu "
-                "producer-wait-skipped=%llu submitted-waiting-for-producer=%llu draw-rejected=%llu encode-late=%llu lock-miss=%llu\n",
-                (unsigned long long)stats.queueBusy, (unsigned long long)stats.noDrawable,
-                (unsigned long long)stats.noFrame, (unsigned long long)stats.producerWaitSkipped,
-                (unsigned long long)stats.submittedWaitingForProducer, (unsigned long long)stats.drawRejected,
-                (unsigned long long)stats.encodeLate, (unsigned long long)state.lockMisses.load(std::memory_order_relaxed));
-            stats.displayCount = 0;
-        }
+    if (!report) return;
+
+    Statistics stats;
+    uint64_t lockMisses;
+    {
+        std::lock_guard lock(state.mutex);
+        if (generation != state.generation || !state.active) return;
+        stats = state.stats;
+        lockMisses = state.lockMisses.load(std::memory_order_relaxed);
     }
-    stats.lastPresented = std::max(stats.lastPresented, timestamp);
+    fprintf(stderr, "[M1 Present] Display interval P95=%.3f ms n=%zu submitted=%llu presented=%llu "
+        "repeated=%llu deadline-miss=%llu dropped=%llu acquire-timeout=%llu\n",
+        p95(samples), sampleCount, (unsigned long long)stats.submitted,
+        (unsigned long long)presented, (unsigned long long)stats.repeated,
+        (unsigned long long)(deadlineMisses + stats.encodeLate), (unsigned long long)stats.dropped,
+        (unsigned long long)stats.acquireTimeouts);
+    fprintf(stderr, "[M1 Present] Scene totals queue-busy=%llu no-drawable=%llu no-frame=%llu "
+        "producer-wait-skipped=%llu submitted-waiting-for-producer=%llu draw-rejected=%llu encode-late=%llu lock-miss=%llu\n",
+        (unsigned long long)stats.queueBusy, (unsigned long long)stats.noDrawable,
+        (unsigned long long)stats.noFrame, (unsigned long long)stats.producerWaitSkipped,
+        (unsigned long long)stats.submittedWaitingForProducer, (unsigned long long)stats.drawRejected,
+        (unsigned long long)stats.encodeLate, (unsigned long long)lockMisses);
 }
 
 void recordGPU(uint64_t generation, uint32_t mode, double gpuMs, NSError *error) {
@@ -414,21 +449,26 @@ void recordGPU(uint64_t generation, uint32_t mode, double gpuMs, NSError *error)
         reportFailure(error.localizedDescription.UTF8String ?: "Metal presentation failed");
         return;
     }
-    Presenter &state = presenter();
-    std::lock_guard lock(state.mutex);
-    if (generation != state.generation || !state.benchmark || !std::isfinite(gpuMs) || gpuMs <= 0.0) return;
+    if (!std::isfinite(gpuMs) || gpuMs <= 0.0) return;
 
-    Statistics &stats = state.stats;
-    if (stats.gpuMode != mode) {
-        stats.gpuMode = mode;
+    CompletionState &completion = presenter().completion;
+    std::array<double, sampleCount> samples;
+    {
+        std::lock_guard lock(completion.mutex);
+        if (generation != completion.generation || !completion.benchmark) return;
+
+        CompletionStatistics &stats = completion.stats;
+        if (stats.gpuMode != mode) {
+            stats.gpuMode = mode;
+            stats.gpuCount = 0;
+        }
+        stats.gpuMs[stats.gpuCount++] = gpuMs;
+        if (stats.gpuCount != sampleCount) return;
+        samples = stats.gpuMs;
         stats.gpuCount = 0;
     }
-    stats.gpuMs[stats.gpuCount++] = gpuMs;
-    if (stats.gpuCount == sampleCount) {
-        fprintf(stderr, "[M1 Present] Metal GPU P95=%.3f ms n=%zu mode=%s\n",
-            p95(stats.gpuMs), sampleCount, modeName(mode));
-        stats.gpuCount = 0;
-    }
+    fprintf(stderr, "[M1 Present] Metal GPU P95=%.3f ms n=%zu mode=%s\n",
+        p95(samples), sampleCount, modeName(mode));
 }
 
 bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update, const DisplayTiming &display) {
@@ -514,7 +554,6 @@ bool draw(Presenter &state, const Frame &frame, CAMetalDisplayLinkUpdate *update
 
     // The display callback can miss its submission window while encoding.
     if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
-        ++state.stats.deadlineMisses;
         ++state.stats.encodeLate;
         traceDisplayOutcome(display, "encode-late");
         return false;
@@ -664,6 +703,10 @@ void RAYM1PresentSetLayer(CAMetalLayer *layer) {
         state.hostLayer = layer;
         state.active = false;
         state.claimed = false;
+        {
+            std::lock_guard completionLock(state.completion.mutex);
+            state.completion.active = false;
+        }
         state.pending.swap(dropped);
         state.token = false;
         state.displayTick.notify_all();
@@ -815,6 +858,12 @@ void RAYM1PresentSetActive(bool active, uint64_t generation) {
             state.lockMisses.store(0, std::memory_order_relaxed);
             state.lastSelected = 0;
         }
+        {
+            std::lock_guard completionLock(state.completion.mutex);
+            if (active && generation != state.completion.generation) state.completion.stats = {};
+            state.completion.active = active;
+            state.completion.generation = generation;
+        }
         state.active = active;
         state.generation = generation;
         hitchTraceScene.store(active && state.traceArmed ? generation : 0, std::memory_order_relaxed);
@@ -828,10 +877,14 @@ void RAYM1PresentSetActive(bool active, uint64_t generation) {
 
 void RAYM1PresentSetBenchmark(bool active) {
     Presenter &state = presenter();
+    {
+        std::lock_guard lock(state.completion.mutex);
+        state.completion.benchmark = active;
+        state.completion.stats.displayCount = 0;
+        state.completion.stats.gpuCount = 0;
+    }
+    if (!active) return;
     std::lock_guard lock(state.mutex);
-    state.benchmark = active;
-    state.stats.displayCount = 0;
-    state.stats.gpuCount = 0;
     if (active && state.traceHitches && !state.traceArmed) {
         state.traceArmed = true;
         const double host = CACurrentMediaTime();
