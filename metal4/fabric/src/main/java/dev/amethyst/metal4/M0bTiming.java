@@ -32,7 +32,11 @@ public final class M0bTiming {
     // Preserve the existing start and end query offsets. Trace appends an optional pre-blit marker.
     private static final int QUERIES_PER_SAMPLE = TRACE_HITCHES ? 3 : 2;
     private static final int QUERY_COUNT = QUERIES_PER_SAMPLE * QUERY_SAMPLES;
-    private static final long WARMUP_NS = TimeUnit.SECONDS.toNanos(15);
+    private static final int DEFAULT_WARMUP_SECONDS = 15;
+    private static final int WARMUP_SECONDS = M1_REQUESTED
+        ? Math.max(DEFAULT_WARMUP_SECONDS, Integer.getInteger("ray.m1.benchmark.warmupSeconds", DEFAULT_WARMUP_SECONDS))
+        : DEFAULT_WARMUP_SECONDS;
+    private static final long WARMUP_NS = TimeUnit.SECONDS.toNanos(WARMUP_SECONDS);
     private static final long QUERY_POLL_NS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long QUERY_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(2);
     private static final long PRESENT_GAP_NS = TimeUnit.SECONDS.toNanos(2);
@@ -267,9 +271,9 @@ public final class M0bTiming {
         }
         collecting = true;
         if (metalPresentation) M1Surface.setBenchmark(true);
-        LOGGER.info("{} Started mode={} size={}x{} renderer={} vsync={} fpsLimit={} cadence={}",
+        LOGGER.info("{} Started mode={} size={}x{} renderer={} vsync={} fpsLimit={} cadence={} warmupSeconds={}",
             benchmarkTag, benchmarkMode, width, height, device.getDeviceInfo().driverInfo(), game.options.enableVsync().get(),
-            game.getFramerateLimitTracker().getFramerateLimit(), SAMPLE_EVERY);
+            game.getFramerateLimitTracker().getFramerateLimit(), SAMPLE_EVERY, WARMUP_SECONDS);
     }
 
     private static void collectQueries(long now) {

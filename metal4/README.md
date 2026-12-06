@@ -133,6 +133,15 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 
 `off` 记录 960 次 Vulkan 双线性放大。`bilinear` 和 `spatial` 的 960 帧全部以半分辨率交给 Metal，均未回退至全分辨率、补做 Vulkan 放大或跳过交接。`spatial` 的两次约 33 ms 显示间隔都发生在显示回调取不到新 Vulkan 帧时。三轮各约 16 秒，覆盖短时表现。后续热机测试继续按热状态对照两队列数据。
 
+### M1 双队列热机复测
+
+Vulkan 发布空间超分帧后，MetalFX 立即进入独立队列，读取共享颜色并写入两个轮转的私有输出槽。显示回调在呈现队列上合成。呈现队列空闲时可以在 GPU 上等待已入队的空间超分完成。源槽等空间队列释放。输出槽丢弃时等空间队列完成，参加合成时还要等呈现队列释放。
+
+1. 用同一 IPA 和诊断 JAR，按上面的半分辨率设置分别启动 `bilinear` 和 `spatial`。两档都加 `-Dray.m1.benchmark.warmupSeconds=60 -Dray.m1.traceHitches=true`，并保留自动隐藏 HUD。用同一存档、路线、亮度、方向、供电、VSync 和帧率上限。
+2. 每轮先把设备暖到 `Fair`，再重启应用并立即进入存档，保持活动约 80 秒。用 `[M1 Hitch] thermal` 和 `[M1 Benchmark] Started` 核对正式采样前已连续处于 `Fair` 至少 60 秒，并且完整采样窗口也处于 `Fair`。中途更换热状态的日志单独保留。
+3. 对照实际显示 FPS、≥25 ms 的显示间隔、`producer-wait-skipped`、`submitted-waiting-for-producer`、`spatial-slots-busy` 和 `lock-miss`。检查正式窗口仍有半分辨率交接，并记录 Vulkan `preBlitGpuP95Ms`、Metal `stage=spatial` 和 `stage=present` 的 GPU P95。保留的 `Metal GPU P95=… mode=spatial` 对同一真实帧的两个阶段 GPU 时长先求和再取 P95，涵盖完成合成的空间超分帧。两阶段的 P95 各自独立汇总。
+4. 正式采样结束后，两档都在同一地点、同一视角、相同时间和天气用 iOS 截一张屏。截图保持游戏 HUD 隐藏，对照树叶、玻璃、远处栅栏和斜边。另测新建世界的存档缩略图、快速锁屏和解锁、旋转、返回游戏。后台日志应有 `owner=metal markers completed=yes` 和 `Vulkan and Metal presentation GPU work complete`。从「文件 → 我的 iPhone → Amethyst → Logs」导出 `.log`。
+
 ## MSL 4.1 真机对照
 
 用 SideStore 为 `AmethystMSL41-unsigned.ipa` 签名并安装。探针需要 iOS 27.0 或更高版本，应用名称为 **Amethyst MSL 4.1**。打开应用后点「运行 GPU 探针」并保持前台。结束后点「分享日志」，或在「文件 → 浏览 → 我的 iPhone → Amethyst MSL 4.1」找到 `.log`。 [Xcode 27.2 构建产物](https://github.com/bp00qd-sudo/RAYLauncher/actions/runs/46238213676/artifacts/15301305075)
