@@ -22,6 +22,8 @@ public final class M0bTiming {
     private static final Logger LOGGER = LoggerFactory.getLogger("amethyst-metal4");
     private static final String MODE = System.getProperty("ray.m0b", "off");
     private static final boolean M1_REQUESTED = Boolean.getBoolean("ray.m1.benchmark");
+    static final boolean SCALED_M1_BENCHMARK = M1_REQUESTED && "50".equals(System.getProperty("ray.m0b.worldScale"));
+    private static final boolean HIDE_BENCHMARK_HUD = SCALED_M1_BENCHMARK && Boolean.getBoolean("ray.m1.benchmark.hideHud");
     private static final boolean REQUESTED = M1_REQUESTED || Boolean.getBoolean("ray.m0b.benchmark");
     private static final boolean TRACE_HITCHES = Boolean.getBoolean("ray.m1.traceHitches");
     private static final int SAMPLE_EVERY = 4;
@@ -63,10 +65,20 @@ public final class M0bTiming {
     private static String benchmarkTag;
     private static boolean metalPresentation;
     private static boolean m1Benchmark;
+    private static boolean benchmarkHudPrepared;
 
     private static final HitchTrace hitchTrace = TRACE_HITCHES ? new HitchTrace() : null;
 
     private M0bTiming() {}
+
+    public static void prepareBenchmarkHud(Minecraft game, boolean renderLevel) {
+        if (!HIDE_BENCHMARK_HUD || benchmarkHudPrepared || !renderLevel || game.level == null ||
+                !game.isGameLoadFinished() || !game.isWindowActive() || game.isPaused() ||
+                game.gui.screen() != null || game.gui.overlay() != null) return;
+        benchmarkHudPrepared = true;
+        if (!game.gui.hud.isHidden()) game.gui.hud.toggle();
+        LOGGER.info("[M1 Benchmark] Minecraft HUD hidden for the half-resolution comparison");
+    }
 
     public static void traceFrameStart() {
         if (hitchTrace != null) hitchTrace.beginFrame();
@@ -225,6 +237,10 @@ public final class M0bTiming {
                 int skippedFrames = metalPresentation ? frames - capturedFrames : 0;
                 LOGGER.info("[M1 Benchmark] mode={} lowResBypassFrames={} fullResFrames={} lateGuiFallbackFrames={} vulkanBilinearCount={} skippedFrames={}",
                     benchmarkMode, scaledFrames, fullResFrames, lateGuiFallbackFrames, vulkanBilinearCount, skippedFrames);
+                if (SCALED_M1_BENCHMARK && M1Surface.scaleRequested() && scaledFrames == 0) {
+                    LOGGER.warn("[M1 Benchmark] No half-resolution frames reached the requested {} mode. See the [M1 Scale] diagnostics.",
+                        M1Surface.modeName());
+                }
             }
             if (metalPresentation) M1Surface.setBenchmark(false);
             waitingForQueries = true;

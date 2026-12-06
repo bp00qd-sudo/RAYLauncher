@@ -2,9 +2,12 @@ package dev.amethyst.metal4.mixin;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import dev.amethyst.metal4.M0bFrame;
+import dev.amethyst.metal4.M0bTiming;
 import dev.amethyst.metal4.M0bWorldScale;
 import dev.amethyst.metal4.M1Surface;
 import dev.amethyst.metal4.Metal4Diagnostics;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.OptionsRenderState;
@@ -25,6 +28,11 @@ public class GameRendererMixin {
     @Shadow @Final private GameRenderState gameRenderState;
     @Shadow @Final private RenderTarget hud3DTarget;
     @Unique private boolean amethyst$scaledHudDepth;
+
+    @Inject(method = "extract(Lnet/minecraft/client/DeltaTracker;Z)V", at = @At("HEAD"), require = 0)
+    private void amethyst$prepareBenchmarkHud(DeltaTracker deltaTracker, boolean renderLevel, CallbackInfo callback) {
+        M0bTiming.prepareBenchmarkHud(Minecraft.getInstance(), renderLevel);
+    }
 
     @Inject(method = "render()V", at = @At("HEAD"), require = 0)
     private void amethyst$beginMetalFrame(CallbackInfo callback) {

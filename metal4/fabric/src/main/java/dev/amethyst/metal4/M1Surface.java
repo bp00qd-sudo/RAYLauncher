@@ -52,6 +52,8 @@ public final class M1Surface implements GpuSurfaceBackend {
     private boolean paced;
     private boolean loggedCopyError;
     private boolean loggedNativeError;
+    private String lastWorldScaleStatus;
+    private String lastHandoffStatus;
 
     private record DeferredWorld(GpuTextureView source, Runnable drawBilinear) {}
 
@@ -101,28 +103,59 @@ public final class M1Surface implements GpuSurfaceBackend {
     }
 
     public static boolean worldCanScale(Minecraft game) {
-        if (current == null || !scaleRequested()) return false;
+        M1Surface surface = current;
+        if (surface == null || !scaleRequested()) return false;
+        String blocker = worldScaleBlocker(game);
+        if (M0bTiming.SCALED_M1_BENCHMARK && game.level != null) {
+            String status = blocker == null ? "eligible" : blocker;
+            if (!status.equals(surface.lastWorldScaleStatus)) {
+                surface.lastWorldScaleStatus = status;
+                LOGGER.info("[M1 Scale] mode={} world={}", REQUEST, status);
+            }
+        }
+        return blocker == null;
+    }
+
+    private static String worldScaleBlocker(Minecraft game) {
         GameRenderState state = game.gameRenderer.gameRenderState();
-        return state.shouldRenderLevel && state.guiRenderState.isHudHidden &&
-            state.guiRenderState.panoramaRenderState == null && !state.levelRenderState.cameraRenderState.isPanoramicMode &&
-            game.gui.screen() == null && game.gui.overlay() == null;
+        if (!state.shouldRenderLevel) return "world not rendered";
+        if (game.gui.screen() != null) return "screen open";
+        if (game.gui.overlay() != null) return "overlay open";
+        if (!state.guiRenderState.isHudHidden) return "Minecraft HUD visible";
+        if (state.guiRenderState.panoramaRenderState != null || state.levelRenderState.cameraRenderState.isPanoramicMode) {
+            return "panorama frame";
+        }
+        return null;
     }
 
     public static boolean deferBilinear(GpuTextureView source, GpuTextureView output, Runnable drawBilinear) {
         M1Surface surface = current;
         Minecraft game = Minecraft.getInstance();
-        if (surface == null || !worldCanScale(game) || !canCopy(source) ||
-                !game.gameRenderer.getAppliedPostEffects().isEmpty() ||
-                ((LevelRendererAccessor) game.levelRenderer).amethyst$hasEntityOutline()) return false;
+        if (surface == null || !worldCanScale(game)) return false;
+        if (!canCopy(source)) return surface.reportHandoff(false, "scaled source unavailable for Vulkan copy");
+        if (!game.gameRenderer.getAppliedPostEffects().isEmpty()) return surface.reportHandoff(false, "post effect active");
+        if (((LevelRendererAccessor) game.levelRenderer).amethyst$hasEntityOutline()) {
+            return surface.reportHandoff(false, "entity outline active");
+        }
         int width = output.getWidth(0);
         int height = output.getHeight(0);
         GpuSurface.Configuration configuration = surface.configuration;
-        if (configuration == null || width != configuration.width() || height != configuration.height() ||
-                !M1Native.nativeCanScale(surface.handle, source.getWidth(0), source.getHeight(0), width, height)) {
-            return false;
+        if (configuration == null || width != configuration.width() || height != configuration.height()) {
+            return surface.reportHandoff(false, "surface size not ready");
+        }
+        if (!M1Native.nativeCanScale(surface.handle, source.getWidth(0), source.getHeight(0), width, height)) {
+            return surface.reportHandoff(false, "Metal surface or scaler not ready");
         }
         surface.deferredWorld = new DeferredWorld(source, drawBilinear);
-        return true;
+        return surface.reportHandoff(true, "ready");
+    }
+
+    private boolean reportHandoff(boolean ready, String status) {
+        if (M0bTiming.SCALED_M1_BENCHMARK && !status.equals(lastHandoffStatus)) {
+            lastHandoffStatus = status;
+            LOGGER.info("[M1 Scale] mode={} lowResHandoff={}", REQUEST, status);
+        }
+        return ready;
     }
 
     public static void beforeGuiDraw(boolean hasDraws) {

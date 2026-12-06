@@ -100,6 +100,8 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 
 每轮从同一热状态开始，使用同一存档、路线、帧率限制和垂直同步设置。进世界后保持横屏和前台，按同一路线移动或转动视角，避免闲置限帧。测量先预热 15 秒，再采集 960 帧。两条 `[M0b Benchmark]` 汇总分别记录呈现调用间隔（`n=960`）和含 GUI、放大及交换链 blit 的 Vulkan GPU 时间（`n=240`）。从「文件 → 我的 iPhone → Amethyst → Logs」导出两份 `.log`，并记录测量期间的热状态。
 
+`125011Z` 和 `125221Z` 的真机记录均使用 `-Dray.m0b=pipeline`。全分辨率到 50% 世界分辨率的 Vulkan GPU P95 从 15.085 ms 降到 7.999 ms。M1 的 `off` 对照另行关闭 M0b 采集并隐藏游戏 HUD。
+
 ## M1 Metal 独占呈现
 
 使用同一构建的开发 IPA 与 Fabric 诊断 JAR。每次切换参数后完全退出应用再启动。
@@ -116,6 +118,20 @@ iPhone 16 的 `8bdcc9f8` 在四轮真机测试中均出现共享槽等待。全�
 每轮需保留 `.log`。独占模式的后台记录应出现 `owner=metal markers completed=yes`，并确认 Metal 呈现队列与共享槽排空。场景关闭前，若 Vulkan 队列尾标记尚未准备好，主线程在总排空期限内最多等待 30 ms，由工作线程完成缓冲准备。同一场景代际只提交一组标记。Vulkan 回退路径继续用 Vulkan present fence 验证已发出的呈现。真机验收还需比较原 Vulkan 与 Metal 显示的颜色、Y 方向、触控和恢复画面。
 
 性能对照分三轮，分别设置 `-Dray.m1.present=off`、`-Dray.m1.present=bilinear` 和 `-Dray.m1.present=spatial`。三轮均加 `-Dray.m1.benchmark=true -Dray.m0b=off -Dray.m0b.worldScale=50`，隐藏 HUD，并保持相同方向、VSync、帧率上限、路线和起始热状态。`off` 使用 50% 世界分辨率、Vulkan 双线性放大和原交换链。前台保持 15 秒完成预热，再采集 960 帧。`[M1 Benchmark]` 记录半分辨率交接、全分辨率呈现输入、GUI 阶段回退、Vulkan 双线性放大次数和跳过交接的帧数。`off` 的 `vulkanBilinearCount` 应为 960。比较 Metal 显示模式时另核对实际显示间隔与 drawable 呈现统计。
+
+触屏测试可在三轮都加 `-Dray.m1.benchmark.hideHud=true`，进世界后自动隐藏一次 Minecraft HUD。此后 F1 仍可切换 HUD。`[M1 Scale]` 记录世界缩放资格和半分辨率交接的状态变化。`spatial` 验收需同时看到 `MetalFX spatial ready`、`lowResBypassFrames` 大于零，以及 `Metal GPU` 汇总里的 `mode=spatial`。
+
+### iPhone 16 半分辨率对照
+
+三轮均使用 `1278×589 → 2556×1179`、VSync、60 FPS 上限、自动 JVM 堆上限 1536 MiB，关闭光影和 M0b 采集，自动隐藏 Minecraft HUD。正式采集各为 960 个游戏帧，Vulkan GPU 每四帧采样一次。实际显示 FPS 和长间隔根据 Metal HUD 在基准窗口内的显示间隔计算。Metal 呈现 GPU P95 为每 120 帧汇总的范围。
+
+| 模式与日志 | 实际显示 FPS | 显示间隔 ≥ 25 ms | Vulkan GPU P95 | Metal 呈现 GPU P95 | 热状态 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Vulkan 双线性 `off` · `062129Z` | 58.99 | 16 | 7.746 ms | — | Nominal → Fair，约第 11.3 秒 |
+| Metal 双线性 `bilinear` · `061925Z` | 60.09 | 0 | 6.206 ms | 2.34–2.43 ms | Nominal |
+| MetalFX 空间超分 `spatial` · `060944Z` | 59.97 | 2 | 10.110 ms | 11.50–12.30 ms | Nominal → Fair，约第 15.3 秒 |
+
+`off` 记录 960 次 Vulkan 双线性放大。`bilinear` 和 `spatial` 的 960 帧全部以半分辨率交给 Metal，均未回退至全分辨率、补做 Vulkan 放大或跳过交接。`spatial` 的两次约 33 ms 显示间隔都发生在显示回调取不到新 Vulkan 帧时。三轮各约 16 秒，覆盖短时表现。后续热机测试继续按热状态对照两队列数据。
 
 ## MSL 4.1 真机对照
 
