@@ -3,10 +3,10 @@ package dev.amethyst.metal4.mixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandPool;
-import dev.amethyst.metal4.M0bFrame;
 import dev.amethyst.metal4.VulkanCaptureRecording;
 import dev.amethyst.metal4.VulkanCaptureRecording.Recording;
 import java.util.ArrayList;
+import java.util.function.LongConsumer;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -26,10 +26,10 @@ public class VulkanCommandPoolMixin {
 
     @Inject(method = "allocateBuffer", at = @At("RETURN"), require = 0)
     private void amethyst$attributeRecording(CallbackInfoReturnable<VkCommandBuffer> callback) {
-        VulkanCaptureRecording.Attribution capture = VulkanCaptureRecording.currentAllocation();
-        if (capture == null) return;
+        LongConsumer onDiscard = VulkanCaptureRecording.currentAllocation();
+        if (onDiscard == null) return;
         if (amethyst$recordings == null) amethyst$recordings = new ArrayList<>();
-        amethyst$recordings.add(new Recording(capture.ticket(), callback.getReturnValue().address(), capture.color()));
+        amethyst$recordings.add(new Recording(callback.getReturnValue().address(), onDiscard));
     }
 
     @WrapOperation(method = {"reset", "release"}, at = @At(value = "INVOKE",
@@ -62,7 +62,7 @@ public class VulkanCommandPoolMixin {
     private void amethyst$discarded() {
         if (amethyst$recordings == null) return;
         for (Recording recording : amethyst$recordings) {
-            M0bFrame.recordingDiscarded(recording.ticket(), recording.commandBuffer(), recording.color());
+            recording.discard();
         }
         amethyst$recordings.clear();
     }

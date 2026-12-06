@@ -39,6 +39,13 @@ public class GameRendererMixin {
         M1Surface.beginFrame();
     }
 
+    @Inject(method = "takeAutoScreenshot(Ljava/nio/file/Path;)V", at = @At(value = "INVOKE",
+        target = "Lnet/minecraft/client/Screenshot;takeScreenshot(Lcom/mojang/blaze3d/pipeline/RenderTarget;Ljava/util/function/Consumer;)V"),
+        require = 1)
+    private void amethyst$restoreWorldForThumbnail(CallbackInfo callback) {
+        M1Surface.beforeWorldScreenshot();
+    }
+
     @Inject(method = "render3dHud", at = @At("HEAD"), require = 0)
     private void amethyst$matchScaledHudDepth(CameraRenderState camera, PlayerRenderState player,
             OptionsRenderState options, boolean separateDepth, CallbackInfo callback) {

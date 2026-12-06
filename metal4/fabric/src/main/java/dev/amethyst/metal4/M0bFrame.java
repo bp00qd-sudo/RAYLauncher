@@ -183,7 +183,9 @@ public final class M0bFrame {
             long[] values = nativeBegin(colorFormat, depthFormat, width, height);
             if (values == null) return;
             ticket = Ticket.from(values);
-            commands = VulkanCaptureRecording.allocate(encoder, ticket.id(), false);
+            long ticketId = ticket.id();
+            commands = VulkanCaptureRecording.allocate(encoder,
+                address -> recordingDiscarded(ticketId, address, false));
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 if (ticket.initialize()) {
                     int depthAspects = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -222,7 +224,8 @@ public final class M0bFrame {
         VulkanCommandEncoder encoder = capture.encoder();
         VkCommandBuffer commands;
         try {
-            commands = VulkanCaptureRecording.allocate(encoder, ticket.id(), true);
+            commands = VulkanCaptureRecording.allocate(encoder,
+                address -> recordingDiscarded(ticket.id(), address, true));
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 if (measureHandoff) markHandoff(ticket, commands, false);
                 copyImage(commands, stack, capture.color().vkImage(), ticket.color(), VK_IMAGE_ASPECT_COLOR_BIT,
@@ -359,7 +362,7 @@ public final class M0bFrame {
         }
     }
 
-    public static void recordingDiscarded(long ticket, long commandBuffer, boolean color) {
+    private static void recordingDiscarded(long ticket, long commandBuffer, boolean color) {
         if (supportsRecordingProof) nativeRecording(ticket, commandBuffer, color, true);
     }
 

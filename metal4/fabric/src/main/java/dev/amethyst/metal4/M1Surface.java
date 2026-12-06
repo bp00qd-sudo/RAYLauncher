@@ -168,6 +168,13 @@ public final class M1Surface implements GpuSurfaceBackend {
         surface.guiChecked = true;
     }
 
+    public static void beforeWorldScreenshot() {
+        M1Surface surface = current;
+        if (surface == null || surface.deferredWorld == null) return;
+        surface.drawVulkanFallback();
+        surface.reportHandoff(false, "world thumbnail capture");
+    }
+
     public static boolean usesScaledPresentation() {
         return current != null && scaleRequested();
     }
@@ -242,7 +249,8 @@ public final class M1Surface implements GpuSurfaceBackend {
         long id = ticket[0];
         VkCommandBuffer commands;
         try {
-            commands = vulkan.allocateAndBeginTransientCommandBuffer();
+            commands = VulkanCaptureRecording.allocate(vulkan,
+                address -> M1Native.nativeAbort(handle, id, true));
             copy(commands, ((VulkanGpuTexture) chosen.texture()).vkImage(), ticket[1], width, height, ticket[4] != 0);
             int result = vkEndCommandBuffer(commands);
             if (result != VK_SUCCESS) throw new IllegalStateException("vkEndCommandBuffer failed (" + result + ")");

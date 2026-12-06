@@ -1,20 +1,23 @@
 package dev.amethyst.metal4;
 
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
+import java.util.function.LongConsumer;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 /** Connects a diagnostic recording to the command pool that owns its buffer. */
 public final class VulkanCaptureRecording {
-    private static final ThreadLocal<Attribution> ALLOCATING = new ThreadLocal<>();
+    private static final ThreadLocal<LongConsumer> ALLOCATING = new ThreadLocal<>();
 
-    public record Attribution(long ticket, boolean color) {}
-
-    public record Recording(long ticket, long commandBuffer, boolean color) {}
+    public record Recording(long commandBuffer, LongConsumer onDiscard) {
+        public void discard() {
+            onDiscard.accept(commandBuffer);
+        }
+    }
 
     private VulkanCaptureRecording() {}
 
-    public static VkCommandBuffer allocate(VulkanCommandEncoder encoder, long ticket, boolean color) {
-        ALLOCATING.set(new Attribution(ticket, color));
+    public static VkCommandBuffer allocate(VulkanCommandEncoder encoder, LongConsumer onDiscard) {
+        ALLOCATING.set(onDiscard);
         try {
             return encoder.allocateAndBeginTransientCommandBuffer();
         } finally {
@@ -22,7 +25,7 @@ public final class VulkanCaptureRecording {
         }
     }
 
-    public static Attribution currentAllocation() {
+    public static LongConsumer currentAllocation() {
         return ALLOCATING.get();
     }
 }
