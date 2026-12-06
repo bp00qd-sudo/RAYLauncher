@@ -56,6 +56,7 @@ NATIVE_SYMBOLS = {
         "Java_dev_amethyst_metal4_Metal4Diagnostics_nativeProbeXor", "Java_dev_amethyst_metal4_M0bFrame_nativeOpen",
         "Java_dev_amethyst_metal4_M0bFrame_nativeBegin", "Java_dev_amethyst_metal4_M0bFrame_nativeAbort",
         "Java_dev_amethyst_metal4_M0bFrame_nativeMarkHandoff", "Java_dev_amethyst_metal4_M0bFrame_nativeSetEnhancement",
+        "Java_dev_amethyst_metal4_M0bFrame_nativeRecording",
         "Java_dev_amethyst_metal4_M1Native_nativeOpen", "Java_dev_amethyst_metal4_M1Native_nativeCreate",
         "Java_dev_amethyst_metal4_M1Native_nativeConfigure", "Java_dev_amethyst_metal4_M1Native_nativeIsSuboptimal",
         "Java_dev_amethyst_metal4_M1Native_nativeAcquire", "Java_dev_amethyst_metal4_M1Native_nativeCanScale",

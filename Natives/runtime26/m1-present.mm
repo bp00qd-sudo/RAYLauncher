@@ -227,10 +227,10 @@ bool idle(const Presenter &state) {
 }
 
 // Private outputs are reusable after their queue tails. Raw Vulkan frames still need a drop notification.
-void discard(Presenter &state, const Frame &frame, std::deque<uint64_t> &drops) {
+void discard(Presenter &state, const Frame &frame, std::deque<uint64_t> &drops, bool countDrop = true) {
     if (frame.spatialSlot >= 0) state.scaled[frame.spatialSlot].pending = false;
     else drops.push_back(frame.id);
-    ++state.stats.dropped;
+    if (countDrop) ++state.stats.dropped;
 }
 
 void discardPending(Presenter &state, std::deque<uint64_t> &drops) {
@@ -702,14 +702,16 @@ bool enqueueSpatial(Presenter &state, Frame frame, int index, std::shared_ptr<Sp
     return true;
 }
 
-bool draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLinkUpdate *update,
-          const DisplayTiming &display, bool waitingForProducer) {
+enum class DrawResult { Submitted, EncodeLate, Rejected, Inactive };
+
+DrawResult draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLinkUpdate *update,
+                const DisplayTiming &display, bool waitingForProducer) {
     id<CAMetalDrawable> drawable = update.drawable;
     id<MTLTexture> destination = drawable.texture;
     id<MTLResidencySet> drawableResidency = drawable.layer.residencySet;
     if (!destination || destination.pixelFormat != drawableFormat || !drawableResidency ||
         destination.width != frame.extent.outputWidth ||
-        destination.height != frame.extent.outputHeight) return false;
+        destination.height != frame.extent.outputHeight) return DrawResult::Rejected;
 
     id<MTLTexture> source = frame.color;
     const double relativeAspect = (double)destination.width * source.height /
@@ -726,7 +728,7 @@ bool draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLi
     if (!encoder) {
         slot.pass.colorAttachments[0].texture = nil;
         [slot.commands endCommandBuffer];
-        return false;
+        return DrawResult::Rejected;
     }
     const MTLViewport viewport = {0.0, 0.0, (double)destination.width, (double)destination.height, 0.0, 1.0};
     [encoder setViewport:viewport];
@@ -770,11 +772,11 @@ bool draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLi
         uint64_t value;
         {
             std::lock_guard lock(state.mutex);
-            if (state.link == nil || !state.active || state.failed || frame.generation != state.generation) return false;
+            if (state.link == nil || !state.active || state.failed || frame.generation != state.generation) {
+                return DrawResult::Inactive;
+            }
             if (update.targetTimestamp > 0.0 && CACurrentMediaTime() >= update.targetTimestamp) {
-                ++state.stats.encodeLate;
-                traceDisplayOutcome(display, "encode-late");
-                return false;
+                return DrawResult::EncodeLate;
             }
             value = work.submitted + 1;
         }
@@ -812,7 +814,7 @@ bool draw(Presenter &state, const Frame &frame, WorkSlot &slot, CAMetalDisplayLi
             frame.extent.outputHeight, (unsigned long)destination.width, (unsigned long)destination.height,
             (unsigned long long)frame.id);
     }
-    return true;
+    return DrawResult::Submitted;
 }
 
 void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
@@ -871,17 +873,27 @@ void display(CAMetalDisplayLink *link, CAMetalDisplayLinkUpdate *update) {
     state.displayTick.notify_all();
     if (outcome) traceDisplayOutcome(timing, outcome);
 
-    if (slot && !draw(state, frame, *slot, update, timing, waitingForProducer)) {
+    const DrawResult result = slot ? draw(state, frame, *slot, update, timing, waitingForProducer) : DrawResult::Inactive;
+    if (slot && result != DrawResult::Submitted) {
+        const char *drawOutcome = nullptr;
         {
             std::lock_guard lock(state.mutex);
             slot->encoding = false;
-            if (state.active && frame.generation == state.generation) {
-                ++state.stats.drawRejected;
+            const bool currentScene = state.active && !state.failed &&
+                frame.generation == state.generation && link == state.link;
+            if (currentScene && result != DrawResult::Inactive) {
+                if (result == DrawResult::EncodeLate) {
+                    ++state.stats.encodeLate;
+                    drawOutcome = "encode-late";
+                } else {
+                    ++state.stats.drawRejected;
+                    drawOutcome = "draw-rejected";
+                }
                 ++state.stats.repeated;
             }
-            discard(state, frame, dropped);
+            discard(state, frame, dropped, currentScene && result == DrawResult::Rejected);
         }
-        traceDisplayOutcome(timing, "draw-rejected");
+        if (drawOutcome) traceDisplayOutcome(timing, drawOutcome);
     }
     dropSourceFrames(dropped);
 }
@@ -1028,14 +1040,25 @@ bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLResidencySet> residency, id
             if (!state.spatialEncoding) {
                 const uint64_t spatialDone = state.spatial.done.signaledValue;
                 const uint64_t presentDone = state.present.done.signaledValue;
+                const auto completed = [&](size_t slot) {
+                    return state.spatial.slots[slot].doneValue <= spatialDone &&
+                        state.scaled[slot].presentValue <= presentDone;
+                };
                 for (size_t i = 0; i < workSlotCount; ++i) {
-                    WorkSlot &work = state.spatial.slots[i];
-                    const SpatialSlot &slot = state.scaled[i];
-                    if (!slot.pending && work.doneValue <= spatialDone && slot.presentValue <= presentDone) {
+                    if (!state.scaled[i].pending && completed(i)) {
                         index = static_cast<int>(i);
-                        work.encoding = true;
-                        state.spatialEncoding = true;
                         break;
+                    }
+                }
+                if (index < 0) {
+                    // Display removes a frame from pending before it starts encoding.
+                    const auto oldest = std::find_if(state.pending.begin(), state.pending.end(), [&](const Frame &queued) {
+                        return queued.spatialSlot >= 0 && completed(static_cast<size_t>(queued.spatialSlot));
+                    });
+                    if (oldest != state.pending.end()) {
+                        index = oldest->spatialSlot;
+                        discard(state, *oldest, dropped);
+                        state.pending.erase(oldest);
                     }
                 }
             }
@@ -1044,6 +1067,8 @@ bool RAYM1PresentPublish(id<MTLTexture> color, id<MTLResidencySet> residency, id
                 ++state.stats.dropped;
                 return false;
             }
+            state.spatial.slots[index].encoding = true;
+            state.spatialEncoding = true;
         } else {
             enqueueFrame(state, std::move(frame), dropped);
         }
